@@ -1,4 +1,5 @@
 import { type SdkConfig, send, unboundFetch } from "../config.js";
+import type { SdkService } from "../errors.js";
 import { createDpopProof } from "./dpop.js";
 import { serverNow, type Session } from "./signin.js";
 
@@ -7,11 +8,12 @@ import { serverNow, type Session } from "./signin.js";
  * fresh proof per request. The method is upper-cased once and both sent and signed (htm),
  * since verifiers compare htm exactly and fetch upper-cases only its six standard methods.
  * The proof's iat is the device clock plus session.clockOffsetMs (dauth's clock).
- * Uses cfg.fetchImpl; a rejected fetch becomes a NetworkError.
+ * Uses cfg.fetchImpl; a rejected fetch becomes a NetworkError for `service` (default "accounts").
  */
 export function authedFetch(
   cfg: Pick<SdkConfig, "fetchImpl">,
-  session: Session
+  session: Session,
+  service: SdkService = "accounts"
 ): (url: string, init?: RequestInit) => Promise<Response> {
   const f = unboundFetch(cfg);
   return async (url, init = {}) => {
@@ -22,6 +24,6 @@ export function authedFetch(
       "DPoP",
       await createDpopProof(session.dpopKey, method, url, session.token, serverNow(session.clockOffsetMs))
     );
-    return send(f, "accounts", url, { ...init, method, headers });
+    return send(f, service, url, { ...init, method, headers });
   };
 }

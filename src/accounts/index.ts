@@ -93,6 +93,14 @@ export {
   UserOperationUnknownError,
 } from "./errors.js";
 export {
+  type AccessEntry,
+  OrgHostClient,
+  OrgHostError,
+  type OrgHostSessions,
+  type StoredRecord,
+  type WriteResult,
+} from "./orghost/index.js";
+export {
   type TurnkeySignMode,
   turnkeyWalletDidKey,
   TurnkeyWalletSigner,

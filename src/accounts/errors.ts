@@ -11,7 +11,7 @@ export {
 const describe = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
 
 /** The service a request went to. */
-export type SdkService = "accounts" | "dauth" | "directory";
+export type SdkService = "accounts" | "dauth" | "directory" | "org host";
 
 /**
  * fetch itself rejected (offline, DNS, TLS, CORS, abort) on a call to accounts, dauth
@@ -323,7 +323,8 @@ export type UsageErrorCode =
   | "timeout_invalid"
   | "ability_not_grantable"
   | "abilities_empty"
-  | "validity_invalid";
+  | "validity_invalid"
+  | "path_segment_invalid";
 
 /** The SDK was called in a way it refuses: a missing scope or config, a misbehaving DpopKey, or a guarded action. */
 export class UsageError extends AccountSdkError {

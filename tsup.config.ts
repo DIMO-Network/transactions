@@ -10,6 +10,7 @@ export default defineConfig({
     "core/index": "src/accounts/core/index.ts",
     "auth/index": "src/accounts/auth/index.ts",
     "directory/index": "src/accounts/directory/index.ts",
+    "orghost/index": "src/accounts/orghost/index.ts",
   },
   outDir: "dist/accounts",
   tsconfig: "tsconfig.accounts.json",

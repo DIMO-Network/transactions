@@ -54,6 +54,16 @@
         "default": "./dist/accounts/directory/index.cjs"
       }
     },
+    "./accounts/orghost": {
+      "import": {
+        "types": "./dist/accounts/orghost/index.d.ts",
+        "default": "./dist/accounts/orghost/index.js"
+      },
+      "require": {
+        "types": "./dist/accounts/orghost/index.d.cts",
+        "default": "./dist/accounts/orghost/index.cjs"
+      }
+    },
     "./dist/*.js": "./dist/*.js",
     "./dist/*.cjs": "./dist/*.cjs",
     "./dist/*": {
@@ -75,6 +85,9 @@
       ],
       "accounts/directory": [
         "./dist/accounts/directory/index.d.ts"
+      ],
+      "accounts/orghost": [
+        "./dist/accounts/orghost/index.d.ts"
       ]
     }
   },
