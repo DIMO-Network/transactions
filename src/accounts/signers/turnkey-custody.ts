@@ -4,7 +4,6 @@ import { createActivityPoller, type TurnkeyClient } from "@turnkey/http";
 
 import { didKeyFromCompressed, ethAddressFromDidKey } from "../core/index.js";
 import { TurnkeyError } from "../errors.js";
-import { CAR_CUSTODY_WALLET } from "./custody-wallet.js";
 import { TurnkeyWalletSigner } from "./turnkey.js";
 import type { Signer } from "./types.js";
 
@@ -16,7 +15,7 @@ export interface CarCustody {
   keys(): Promise<Signer[]>;
 }
 
-export { CAR_CUSTODY_WALLET };
+export const CAR_CUSTODY_WALLET = "car-custody";
 
 const PAGE = 100;
 type WalletAccount = Awaited<ReturnType<TurnkeyClient["getWalletAccounts"]>>["accounts"][number];
