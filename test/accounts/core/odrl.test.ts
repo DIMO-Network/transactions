@@ -182,7 +182,13 @@ describe("decodeCarGrant refusals", () => {
     }
   });
   it("refuses an unknown action and a command ability", () => {
-    for (const a of ["dimo:bogus.read", "dimo:command.lock", "telemetry.read"]) {
+    for (const a of [
+      "dimo:bogus.read",
+      "dimo:command.lock",
+      "telemetry.read",
+      "dimo:telemetry:read",
+      "dimo:telemetry.read.x",
+    ]) {
       const o = goodOdrl();
       perm(o).action = [a];
       refuses(o);

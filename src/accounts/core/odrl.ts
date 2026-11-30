@@ -101,10 +101,8 @@ function parseTime(v: unknown, what: string): Date {
 }
 
 function abilityOf(action: unknown): ReadAbility {
-  if (typeof action !== "string" || !action.startsWith(PREFIX))
-    return unsupported(`action ${JSON.stringify(action)} is outside the DIMO profile`);
-  const ability = action.slice(PREFIX.length).replace(".", ":");
-  if (!isReadAbility(ability)) return unsupported(`action ${JSON.stringify(action)} is not a read ability`);
+  const ability = READ_ABILITIES.find((a) => actionOf(a) === action);
+  if (!ability) return unsupported(`action ${JSON.stringify(action)} is not one this SDK writes`);
   return ability;
 }
 
