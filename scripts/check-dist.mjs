@@ -12,7 +12,7 @@ import console from "node:console";
 import { createRequire } from "node:module";
 import process from "node:process";
 import { build } from "esbuild";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -105,6 +105,24 @@ const mainEsm = await import(pathToFileURL(resolve(dist, "index.js")).href);
 for (const e of LIGHT) {
   sameExports(`cjs ${e}`, mainCjs, require(resolve(dist, `${e}/index.cjs`)), MUST_SHARE[e]);
   sameExports(`esm ${e}`, mainEsm, await import(pathToFileURL(resolve(dist, `${e}/index.js`)).href), MUST_SHARE[e]);
+}
+
+// 4. The root build (tsc, everything in dist outside dist/accounts) only ships what tsc emitted:
+//    each relative import or require in it must name a file that exists in dist.
+const distRoot = resolve(root, "dist");
+const rootFiles = (dir) =>
+  readdirSync(dir).flatMap((n) => {
+    const p = resolve(dir, n);
+    if (p === dist) return [];
+    return statSync(p).isDirectory() ? rootFiles(p) : /\.(js|cjs|mjs)$/.test(n) ? [p] : [];
+  });
+const REL = /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|\bimport\s+)["'](\.{1,2}\/[^"']*)["']/g;
+for (const file of rootFiles(distRoot)) {
+  for (const [, spec] of readFileSync(file, "utf8").matchAll(REL)) {
+    const t = resolve(dirname(file), spec);
+    const ok = [t, `${t}.js`, resolve(t, "index.js")].some((c) => existsSync(c) && statSync(c).isFile());
+    if (!ok) fail(`${file.slice(root.length + 1)} imports "${spec}", which is not in dist`);
+  }
 }
 
 if (failures.length) {
