@@ -126,6 +126,27 @@ describe("decodeCarGrant refusals", () => {
   it("accepts what encode produces", () => {
     expect(decodeCarGrant(goodOdrl()).vehicle).toBe("did:dimo:car");
   });
+  it("accepts an absent dimo:redelegate as none", () => {
+    for (const c of fixture.cases) {
+      const o = clone(c.odrl);
+      delete o["dimo:redelegate"];
+      expect(decodeCarGrant(o)).toEqual({ ...fromRecord(c.record), uri: c.uri });
+    }
+  });
+  it("refuses any other redelegate content", () => {
+    for (const r of [
+      { mode: "attenuated" },
+      { mode: "none", exclusive: true },
+      { mode: "none", maxDepth: 1 },
+      { mode: "none", grantees: ["x"] },
+      {},
+      "none",
+    ]) {
+      const o = goodOdrl();
+      o["dimo:redelegate"] = r;
+      refuses(o);
+    }
+  });
   it("refuses a tag target", () => {
     const o = goodOdrl();
     perm(o)["@type"] = "AssetCollection";
@@ -181,7 +202,6 @@ describe("decodeCarGrant refusals", () => {
     mutate((o) => (o.profile = "https://other"));
     mutate((o) => (o.extra = 1));
     mutate((o) => (perm(o).extra = 1));
-    mutate((o) => delete o["dimo:redelegate"]);
     mutate((o) => (perm(o).constraint = []));
     mutate((o) => (perm(o).constraint[0].operator = "gt"));
     mutate((o) => perm(o).constraint.push(perm(o).constraint[0]));

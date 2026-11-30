@@ -121,9 +121,13 @@ export function decodeCarGrant(odrl: unknown): CarGrant & { uri: string } {
   }
   if (odrl["@type"] !== "Agreement") unsupported(`policy @type ${JSON.stringify(odrl["@type"])} is not "Agreement"`);
   if (odrl.profile !== CONTEXT_DIMO) unsupported("profile is not the DIMO profile");
-  const r = odrl["dimo:redelegate"];
-  if (!isObj(r) || Object.keys(r).length !== 1 || r.mode !== "none")
-    unsupported("dimo:redelegate must be {mode: none}");
+  // Go omits dimo:redelegate when the mode is empty and reads that as "none", so absent and {mode: "none"} both mean no redelegation.
+  if ("dimo:redelegate" in odrl) {
+    const r = odrl["dimo:redelegate"];
+    if (!isObj(r) || Object.keys(r).length !== 1 || r.mode !== "none") {
+      unsupported("dimo:redelegate must be absent or {mode: none}");
+    }
+  }
 
   const perms = odrl.permission;
   if (!Array.isArray(perms) || perms.length !== 1 || !isObj(perms[0])) unsupported("expected exactly one permission");
