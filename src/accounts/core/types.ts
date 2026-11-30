@@ -4,6 +4,8 @@ export type UnsignedOperation = {
   verificationMethods: Record<string, string>;
   alsoKnownAs: string[];
   services: Record<string, { type: string; endpoint: string }>;
+  /** Controlled assets (car DIDs): "sha256:" + base64url of the controller commitment. Omitted when unset. */
+  controlCommitment?: string;
   prev: string | null;
 };
 

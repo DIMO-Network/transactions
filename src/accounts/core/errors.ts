@@ -23,7 +23,10 @@ export type PolicyErrorCode =
   | "services_not_allowed"
   | "rotation_keys"
   | "fragment_not_allowed"
-  | "root_key_type";
+  | "root_key_type"
+  | "controlled_has_methods"
+  | "aliases_not_allowed"
+  | "commitment_invalid";
 
 /** An operation would break the person- or org-DID policy (spec §5), or a key failed proof of possession. */
 export class PolicyError extends AccountSdkError {
@@ -39,7 +42,8 @@ export type EncodingErrorCode =
   | "did_key_invalid"
   | "signature_invalid"
   | "address_invalid"
-  | "utf8_invalid";
+  | "utf8_invalid"
+  | "control_invalid";
 
 /** Input that cannot be encoded the way did-directory's Go code encodes it. */
 export class EncodingError extends AccountSdkError {

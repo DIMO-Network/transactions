@@ -90,7 +90,7 @@
     "lint:accounts": "ESLINT_USE_FLAT_CONFIG=false eslint --ext .ts src/accounts test/accounts e2e/accounts",
     "test": "vitest",
     "check:dist": "node scripts/check-dist.mjs",
-    "vectors:sync": "git -C ../did-directory show origin/main:testdata/vectors/did-ops.json > test/accounts/fixtures/did-ops.json.tmp && mv test/accounts/fixtures/did-ops.json.tmp test/accounts/fixtures/did-ops.json || (rm -f test/accounts/fixtures/did-ops.json.tmp; exit 1)",
+    "vectors:sync": "for f in did-ops control odrl; do git -C ${VECTORS_REPO:-../did-directory} show ${VECTORS_REF:-origin/main}:testdata/vectors/$f.json > test/accounts/fixtures/$f.json.tmp && mv test/accounts/fixtures/$f.json.tmp test/accounts/fixtures/$f.json || { rm -f test/accounts/fixtures/$f.json.tmp; exit 1; }; done",
     "e2e:accounts": "tsx e2e/accounts/run.ts"
   },
   "dependencies": {

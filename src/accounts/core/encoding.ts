@@ -90,13 +90,14 @@ export function encodeSigningPayload(op: UnsignedOperation): Uint8Array {
     goArray(op.alsoKnownAs) +
     ',"services":' +
     services +
+    (op.controlCommitment === undefined ? "" : ',"controlCommitment":' + goString(op.controlCommitment)) +
     ',"prev":' +
     (op.prev === null ? "null" : goString(op.prev)) +
     "}";
   return enc.encode(json);
 }
 
-/** DAG-CBOR of the six-field operation (matches fxamacker canonical encoding). */
+/** DAG-CBOR of the operation: six fields, plus controlCommitment when set (matches fxamacker canonical encoding). */
 export function encodeOperationCbor(op: UnsignedOperation): Uint8Array {
   return cborEncode({
     type: op.type,
@@ -104,6 +105,7 @@ export function encodeOperationCbor(op: UnsignedOperation): Uint8Array {
     verificationMethods: op.verificationMethods,
     alsoKnownAs: op.alsoKnownAs,
     services: op.services,
+    ...(op.controlCommitment === undefined ? {} : { controlCommitment: op.controlCommitment }),
     prev: op.prev,
   });
 }

@@ -1,4 +1,6 @@
 export { isChecksumAddress, toChecksumAddress } from "./address.js";
+export { assertCarDid, buildCarGenesis } from "./car-ops.js";
+export { controlCommitment, type ControlOpening, newControlSalt, verifyControlOpening } from "./control.js";
 export { type DecodedDidKey, decodeDidKey, didKeyFromCompressed, ethAddressFromDidKey } from "./didkey.js";
 export { computeCid, deriveDid, encodeOperationCbor, encodeSigningPayload } from "./encoding.js";
 export { AccountSdkError, EncodingError, type EncodingErrorCode, PolicyError, type PolicyErrorCode } from "./errors.js";
