@@ -26,7 +26,9 @@ export type PolicyErrorCode =
   | "root_key_type"
   | "controlled_has_methods"
   | "aliases_not_allowed"
-  | "commitment_invalid";
+  | "commitment_invalid"
+  | "service_invalid"
+  | "service_conflict";
 
 /** An operation would break the person- or org-DID policy (spec §5), or a key failed proof of possession. */
 export class PolicyError extends AccountSdkError {

@@ -62,7 +62,7 @@ async function change<T>(cfg: SdkConfig, args: KeyChangeArgs, step: Step<T>): Pr
     const head: UnsignedOperation = headOp;
     // A head that breaks the person-DID policy is refused before anything else, so a
     // non-conforming head can never count as "already done".
-    assertPersonDid(head, wallet.didKey);
+    assertPersonDid(head, wallet.didKey, { repository: true });
     const already = step.done?.(head, prevCid, log);
     if (already !== undefined) return { cid: prevCid, ...already };
     const { op, extra } = step.build(head, prevCid);

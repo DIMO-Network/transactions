@@ -27,7 +27,7 @@ function walletOf(head: UnsignedOperation): string {
 // Builders never repair a non-conforming head: it must already satisfy the policy.
 function assertHead(head: UnsignedOperation): string {
   const wallet = walletOf(head);
-  assertPersonDid(head, wallet);
+  assertPersonDid(head, wallet, { repository: true });
   return wallet;
 }
 
@@ -38,11 +38,11 @@ function next(head: UnsignedOperation, prevCid: string, patch: Partial<UnsignedO
     rotationKeys: [...head.rotationKeys],
     verificationMethods: { ...head.verificationMethods },
     alsoKnownAs: [...head.alsoKnownAs],
-    services: {},
+    services: { ...head.services },
     prev: prevCid,
     ...patch,
   };
-  assertPersonDid(op, wallet);
+  assertPersonDid(op, wallet, { repository: true });
   return op;
 }
 
