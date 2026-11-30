@@ -36,6 +36,14 @@ describe("shareCar", () => {
     expect("uid" in body).toBe(false);
   });
 
+  it("sends each ability once, in first-seen order", async () => {
+    const { ctx, orgHost } = makeCtx();
+    await shareCar(ctx, { ...base, abilities: ["telemetry:read", "events:read", "telemetry:read"] as ReadAbility[] });
+    const body = orgHost.createRecord.mock.calls[0]![2] as { abilities?: unknown };
+    expect(JSON.stringify(body)).not.toMatch(/telemetry:read.*telemetry:read/);
+    expect((await listShares(ctx))[0]!.abilities).toEqual(["telemetry:read", "events:read"]);
+  });
+
   it("reports a parked write as pending", async () => {
     const { ctx, orgHost } = makeCtx();
     orgHost.createRecord.mockResolvedValueOnce({ uri: "at://x/y/z", pending: "p1" } as never);
@@ -57,6 +65,7 @@ describe("shareCar", () => {
     ["non-date validTo", { validTo: "2030-01-01" }, "validity_invalid"],
     ["empty purpose", { purpose: "" }, "validity_invalid"],
     // The grantee exchanging the grant is the caller; dauth refuses a client assertion naming the caller.
+    ["sharing with the person themselves", { to: PERSON }, "self_share"],
     ["clients naming the grantee", { clients: [GRANTEE] }, "client_is_grantee"],
     ["clients including the grantee", { clients: ["did:dimo:eeeeeeeeeeeeeeeeeeeeeeee", GRANTEE] }, "client_is_grantee"],
   ];

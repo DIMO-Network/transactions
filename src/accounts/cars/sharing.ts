@@ -26,15 +26,16 @@ function did(what: string, v: unknown): string {
 
 /**
  * Grants `to` read access to one car. Everything is checked before anything is encoded or written:
- * `to`, `vehicle` and each client must be DIDs, no client may be `to` (`client_is_grantee`: the
+ * `to`, `vehicle` and each client must be DIDs, `to` is not the person (`self_share`), no client may be `to` (`client_is_grantee`: the
  * grantee exchanging the grant is the caller, never a client), `abilities` a non-empty list of READ_ABILITIES
- * (a live ability such as `command:lock` is refused), and `validTo` a valid Date after now.
+ * (a live ability such as `command:lock` is refused), and `validTo` a valid Date after now. Repeated abilities are sent once, in first-seen order.
  * Validity starts a minute before now; the purpose defaults to "login". The record is created
  * with `createRecord` (the host picks its key); `pending` is true when the host parked the write.
  */
 export async function shareCar(ctx: CarsContext, args: ShareCarArgs): Promise<{ uri: string; pending: boolean }> {
   did("to", args.to);
   did("vehicle", args.vehicle);
+  if (args.to === ctx.person) throw new UsageError("self_share", "a person cannot share a car with themselves");
   for (const c of args.clients ?? []) did("a client", c);
   if (args.clients?.includes(args.to)) {
     // The grantee is the caller when it exchanges the grant, and dauth refuses a client
@@ -63,7 +64,7 @@ export async function shareCar(ctx: CarsContext, args: ShareCarArgs): Promise<{ 
     from: ctx.person,
     to: args.to,
     vehicle: args.vehicle,
-    abilities: [...args.abilities],
+    abilities: [...new Set(args.abilities)],
     validFrom: new Date(at.getTime() - 60_000),
     purpose: args.purpose ?? "login",
     issuedAt: at,
