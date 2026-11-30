@@ -71,6 +71,7 @@ import { TypeHashResponse } from ":core/types/responses.js";
 import { sendDIMOTokens } from ":core/actions/sendDIMOTokens.js";
 import { pairAftermarketDevice, pairAftermarketDeviceTypeHash, pairAftermarketDeviceWithAdSig } from ":core/actions/pairAftermarketDevice.js";
 import { TurnkeyClient } from "@turnkey/http";
+import { personWallet } from "./accounts/signers/custody-wallet.js";
 import { polygon } from "viem/chains";
 import { burnVehicle, burnVehicleBatch } from ":core/actions/burnVehicle.js";
 import { burnSyntheticDevice, burnSyntheticDeviceBatch } from ":core/actions/burnSyntheticDevice.js";
@@ -287,7 +288,7 @@ export class KernelSigner {
     });
     const walletAddr = await turnkeyClient.getWalletAccounts({
       organizationId: subOrganizationId,
-      walletId: wallets.wallets[0].walletId,
+      walletId: personWallet(wallets.wallets).walletId,
     });
 
     this.walletAddress = walletAddr.accounts[0].address as `0x${string}`;
@@ -361,7 +362,7 @@ export class KernelSigner {
     });
     const walletAddr = await turnkeyClient.getWalletAccounts({
       organizationId: subOrganizationId,
-      walletId: wallets.wallets[0].walletId,
+      walletId: personWallet(wallets.wallets).walletId,
     });
 
     this.walletAddress = walletAddr.accounts[0].address as `0x${string}`;
@@ -419,7 +420,7 @@ export class KernelSigner {
     });
     const walletAddr = await turnkeyClient.getWalletAccounts({
       organizationId: this.subOrganizationId!,
-      walletId: wallets.wallets[0].walletId,
+      walletId: personWallet(wallets.wallets).walletId,
     });
 
     this.walletAddress = walletAddr.accounts[0].address as `0x${string}`;
@@ -444,7 +445,7 @@ export class KernelSigner {
     });
     const walletAddr = await turnkeyClient.getWalletAccounts({
       organizationId: subOrganizationId,
-      walletId: wallets.wallets[0].walletId,
+      walletId: personWallet(wallets.wallets).walletId,
     });
 
     this.walletAddress = walletAddr.accounts[0].address as `0x${string}`;
