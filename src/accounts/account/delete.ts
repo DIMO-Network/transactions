@@ -25,6 +25,7 @@ import {
   UsageError,
 } from "../errors.js";
 import type { Signer } from "../signers/types.js";
+import { listWalletAccounts } from "../signers/wallet-accounts.js";
 import { isObject } from "./response.js";
 
 export type DeleteStep = "accounts" | "turnkey" | "tombstone";
@@ -254,7 +255,7 @@ async function assertHoldsWallet(
   subOrganizationId: string,
   walletAddress: string
 ): Promise<void> {
-  const { accounts } = await turnkey.getWalletAccounts({ organizationId: subOrganizationId });
+  const accounts = await listWalletAccounts(turnkey, subOrganizationId);
   const holds = accounts.some(
     (a) => a.addressFormat === "ADDRESS_FORMAT_ETHEREUM" && sameAddress(a.address, walletAddress)
   );

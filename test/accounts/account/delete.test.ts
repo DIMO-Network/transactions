@@ -152,7 +152,10 @@ describe("deleteAccount", () => {
     const prev = s.dir.head(s.did).cid;
     const res = await deleteAccount(...s.args());
     expect(s.order).toEqual(["audit", "wallets", "sign", "accounts", "audit", "turnkey", "submit"]);
-    expect(s.getWalletAccounts).toHaveBeenCalledWith({ organizationId: SUB });
+    expect(s.getWalletAccounts).toHaveBeenCalledWith({
+      organizationId: SUB,
+      paginationOptions: { limit: "100" },
+    });
     expect(res.walletAddress).toBe(ethAddressFromDidKey(s.wallet.didKey));
     expect(s.wallet.sign).toHaveBeenCalledTimes(1);
     const [url, init] = s.accounts.mock.calls[0]!;
@@ -551,6 +554,28 @@ describe("deleteAccount only deletes the sub-org that holds the wallet (R6-F3)",
     expect(s.dir.submitted).toHaveLength(0);
   });
 
+  it("finds the wallet's account on the second page of the sub-org's accounts", async () => {
+    const s = await setup();
+    const own = {
+      walletAccountId: "own",
+      addressFormat: "ADDRESS_FORMAT_ETHEREUM",
+      address: ethAddressFromDidKey(s.wallet.didKey),
+      path: "m/44'/60'/0'/0/0",
+    };
+    const filler = Array.from({ length: 100 }, (_, i) => ({
+      walletAccountId: `f${i}`,
+      addressFormat: "ADDRESS_FORMAT_ETHEREUM",
+      address: `0x${i.toString(16).padStart(40, "0")}`,
+      path: `m/44'/60'/1'/0/${i}`,
+    }));
+    s.getWalletAccounts.mockImplementation((async (i: { paginationOptions?: { after?: string } }) => ({
+      accounts: i.paginationOptions?.after ? [own] : filler,
+    })) as never);
+    await deleteAccount(...s.args());
+    expect(s.getWalletAccounts).toHaveBeenCalledTimes(2);
+    expect(s.deleteSubOrganization).toHaveBeenCalled();
+  });
+
   it("resumeDelete re-checks a stored sub-org before deleting it", async () => {
     const s = await setup({ tkFails: true });
     const pending = await pendingAfterTkFailure(s);
@@ -565,7 +590,10 @@ describe("deleteAccount only deletes the sub-org that holds the wallet (R6-F3)",
     expect(err).toBeInstanceOf(DeleteIncompleteError);
     expect((err as DeleteIncompleteError).cause).toBeInstanceOf(TurnkeyError);
     expect((err as DeleteIncompleteError).cause).toMatchObject({ code: "sub_org_mismatch" });
-    expect(s.getWalletAccounts).toHaveBeenCalledWith({ organizationId: OTHER_SUB });
+    expect(s.getWalletAccounts).toHaveBeenCalledWith({
+      organizationId: OTHER_SUB,
+      paginationOptions: { limit: "100" },
+    });
     expect(s.deleteSubOrganization).not.toHaveBeenCalled();
     expect(s.dir.submitted).toHaveLength(0);
   });

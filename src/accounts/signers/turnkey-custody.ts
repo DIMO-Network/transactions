@@ -6,6 +6,7 @@ import { didKeyFromCompressed, ethAddressFromDidKey } from "../core/index.js";
 import { TurnkeyError } from "../errors.js";
 import { TurnkeyWalletSigner } from "./turnkey.js";
 import type { Signer } from "./types.js";
+import { listWalletAccounts, type WalletAccount } from "./wallet-accounts.js";
 
 /** The keys that custody cars: one secp256k1 key per car, each signing only that car's DID operations. */
 export interface CarCustody {
@@ -17,8 +18,6 @@ export interface CarCustody {
 
 export const CAR_CUSTODY_WALLET = "car-custody";
 
-const PAGE = 100;
-type WalletAccount = Awaited<ReturnType<TurnkeyClient["getWalletAccounts"]>>["accounts"][number];
 const PATH = /^m\/44'\/60'\/1'\/0\/(\d+)$/;
 const pathAt = (i: number): string => `m/44'/60'/1'/0/${i}`;
 const accountParams = (i: number) =>
@@ -98,26 +97,9 @@ export class TurnkeyCarCustody implements CarCustody {
     return named[0]?.walletId;
   }
 
-  /**
-   * The wallet's Ethereum accounts on the custody path, ordered by path index. Turnkey pages the
-   * list (10 by default), so it is read 100 at a time, each page after the last account's id,
-   * until a page comes back short.
-   */
+  /** The wallet's Ethereum accounts on the custody path, ordered by path index. */
   private async accounts(walletId: string) {
-    const all: WalletAccount[] = [];
-    let after: string | undefined;
-    for (;;) {
-      const { accounts } = await this.client.getWalletAccounts({
-        organizationId: this.organizationId,
-        walletId,
-        paginationOptions: { limit: String(PAGE), ...(after ? { after } : {}) },
-      });
-      all.push(...accounts);
-      const last = accounts[accounts.length - 1];
-      if (accounts.length < PAGE || !last || last.walletAccountId === after) break;
-      after = last.walletAccountId;
-    }
-    return all
+    return (await listWalletAccounts(this.client, this.organizationId, walletId))
       .filter((a) => a.addressFormat === "ADDRESS_FORMAT_ETHEREUM" && PATH.test(a.path))
       .sort((a, b) => indexOf(a.path) - indexOf(b.path));
   }

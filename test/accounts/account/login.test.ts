@@ -48,13 +48,39 @@ describe("loginWithPasskey", () => {
     const f = vi.fn((url: string) => Promise.resolve(json({ did: "did:dimo:x", url })));
     const r = await loginWithPasskey(withFetch(f), { turnkey: c });
     expect(getWhoami).toHaveBeenCalledWith({ organizationId: "parent" });
-    expect(getWalletAccounts).toHaveBeenCalledWith({ organizationId: "sub" });
+    expect(getWalletAccounts).toHaveBeenCalledWith({
+      organizationId: "sub",
+      paginationOptions: { limit: "100" },
+    });
     expect(f.mock.calls[0]![0]).toBe(`https://accounts.test/api/v2/accounts/by-wallet/${wallet}`);
     expect(r).toEqual({
       subOrganizationId: "sub",
       walletAddress: wallet,
       did: "did:dimo:x",
     });
+  });
+  it("finds the wallet's account on the second page of the sub-org's accounts", async () => {
+    const filler = Array.from({ length: 100 }, (_, i) => ({
+      walletAccountId: `f${i}`,
+      addressFormat: "ADDRESS_FORMAT_ETHEREUM",
+      path: `m/44'/60'/1'/0/${i}`,
+      address: `0x${i.toString(16).padStart(40, "0")}`,
+    }));
+    const own = {
+      walletAccountId: "own",
+      addressFormat: "ADDRESS_FORMAT_ETHEREUM",
+      path: "m/44'/60'/0'/0/0",
+      address: wallet,
+    };
+    const getWalletAccounts = vi.fn(async (i: { paginationOptions?: { after?: string } }) => ({
+      accounts: i.paginationOptions?.after ? [own] : filler,
+    }));
+    const getWhoami = vi.fn(async () => ({ organizationId: "sub", userId: "u" }));
+    const c = { getWhoami, getWalletAccounts } as unknown as TurnkeyClient;
+    const f = vi.fn(() => Promise.resolve(json({ did: "did:dimo:x" })));
+    const r = await loginWithPasskey(withFetch(f), { turnkey: c });
+    expect(r.walletAddress).toBe(wallet);
+    expect(getWalletAccounts).toHaveBeenCalledTimes(2);
   });
   it("returns did null when lookup 404s", async () => {
     const { c } = tk();

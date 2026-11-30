@@ -2,6 +2,7 @@ import type { TurnkeyClient } from "@turnkey/http";
 
 import { normalizeUrl, type SdkConfig, send, unboundFetch } from "../config.js";
 import { TurnkeyError } from "../errors.js";
+import { listWalletAccounts } from "../signers/wallet-accounts.js";
 import { lookupByWallet } from "./accounts.js";
 import { accountsJson } from "./response.js";
 
@@ -107,9 +108,7 @@ export async function loginWithPasskey(cfg: SdkConfig, args: { turnkey: TurnkeyC
       `the passkey belongs to an org's sub-organization (${subOrganizationId}), not to a person's account`
     );
   }
-  const { accounts } = await turnkey.getWalletAccounts({
-    organizationId: subOrganizationId,
-  });
+  const accounts = await listWalletAccounts(turnkey, subOrganizationId);
   const matches = accounts.filter(
     (a) => a.addressFormat === "ADDRESS_FORMAT_ETHEREUM" && a.path === "m/44'/60'/0'/0/0"
   );
