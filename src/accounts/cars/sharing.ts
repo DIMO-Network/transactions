@@ -26,7 +26,8 @@ function did(what: string, v: unknown): string {
 
 /**
  * Grants `to` read access to one car. Everything is checked before anything is encoded or written:
- * `to`, `vehicle` and each client must be DIDs, `abilities` a non-empty list of READ_ABILITIES
+ * `to`, `vehicle` and each client must be DIDs, no client may be `to` (`client_is_grantee`: the
+ * grantee exchanging the grant is the caller, never a client), `abilities` a non-empty list of READ_ABILITIES
  * (a live ability such as `command:lock` is refused), and `validTo` a valid Date after now.
  * Validity starts a minute before now; the purpose defaults to "login". The record is created
  * with `createRecord` (the host picks its key); `pending` is true when the host parked the write.
@@ -35,6 +36,11 @@ export async function shareCar(ctx: CarsContext, args: ShareCarArgs): Promise<{ 
   did("to", args.to);
   did("vehicle", args.vehicle);
   for (const c of args.clients ?? []) did("a client", c);
+  if (args.clients?.includes(args.to)) {
+    // The grantee is the caller when it exchanges the grant, and dauth refuses a client
+    // assertion naming the caller: such a grant could never be used.
+    throw new UsageError("client_is_grantee", "clients must not include the grantee (to)");
+  }
   if (!Array.isArray(args.abilities) || args.abilities.length === 0) {
     throw new UsageError("abilities_empty", "a grant needs at least one ability");
   }

@@ -328,7 +328,8 @@ export type UsageErrorCode =
   | "did_invalid"
   | "uri_invalid"
   | "uri_foreign"
-  | "car_unknown";
+  | "car_unknown"
+  | "client_is_grantee";
 
 /** The SDK was called in a way it refuses: a missing scope or config, a misbehaving DpopKey, or a guarded action. */
 export class UsageError extends AccountSdkError {

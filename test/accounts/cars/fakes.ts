@@ -1,9 +1,14 @@
 import { vi } from "vitest";
 
 import type { CarsContext } from "../../../src/accounts/cars/index.js";
-import { computeCid, type Operation } from "../../../src/accounts/core/index.js";
+import {
+  computeCid,
+  encodeSigningPayload,
+  type Operation,
+  verifyOpSignature,
+} from "../../../src/accounts/core/index.js";
 import type { DirectoryClient } from "../../../src/accounts/directory/client.js";
-import { DidExistsError, HeadMovedError } from "../../../src/accounts/errors.js";
+import { DidExistsError, DirectoryRejectedError, HeadMovedError } from "../../../src/accounts/errors.js";
 import type { OrgHostClient, StoredRecord } from "../../../src/accounts/orghost/client.js";
 import type { CarCustody } from "../../../src/accounts/signers/turnkey-custody.js";
 import type { Signer } from "../../../src/accounts/signers/types.js";
@@ -17,7 +22,17 @@ export const NOW = new Date("2026-11-30T12:00:00Z");
 
 export type Events = string[];
 
-/** An in-memory directory: logs per DID; submit enforces prev. `failSubmit` makes the next submits throw. */
+/** The signature check of the real directory: a genesis by its first rotation key, an update by a rotation key of the head. */
+function signedBy(op: Operation, keys: readonly string[]): boolean {
+  const { sig, ...unsigned } = op;
+  const payload = encodeSigningPayload(unsigned);
+  return keys.some((k) => verifyOpSignature(payload, sig, k));
+}
+
+/**
+ * An in-memory directory: logs per DID; submit enforces prev and checks the signature (a bad one is
+ * DirectoryRejectedError, as the directory's 400). `failSubmit` makes the next submits throw.
+ */
 export function fakeDirectory(events: Events, seed: Record<string, Operation[]> = {}) {
   const logs = new Map<string, Operation[]>(Object.entries(seed).map(([k, v]) => [k, [...v]]));
   const state = { failSubmit: 0 };
@@ -39,8 +54,11 @@ export function fakeDirectory(events: Events, seed: Record<string, Operation[]> 
       const log = logs.get(did);
       if (op.prev === null) {
         if (log) throw new DidExistsError("exists");
-      } else if (!log || computeCid(log.at(-1)!) !== op.prev) {
-        throw new HeadMovedError("moved");
+        if (!signedBy(op, op.rotationKeys.slice(0, 1))) throw new DirectoryRejectedError("genesis signature invalid");
+      } else {
+        const head = log?.at(-1);
+        if (!head || computeCid(head) !== op.prev) throw new HeadMovedError("moved");
+        if (!signedBy(op, head.rotationKeys)) throw new DirectoryRejectedError("update signature invalid");
       }
       logs.set(did, [...(log ?? []), op]);
       events.push(`submit ${did === PERSON ? "person" : "car"}`);

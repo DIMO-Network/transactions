@@ -56,6 +56,9 @@ describe("shareCar", () => {
     ["invalid date", { validTo: new Date("nope") }, "validity_invalid"],
     ["non-date validTo", { validTo: "2030-01-01" }, "validity_invalid"],
     ["empty purpose", { purpose: "" }, "validity_invalid"],
+    // The grantee exchanging the grant is the caller; dauth refuses a client assertion naming the caller.
+    ["clients naming the grantee", { clients: [GRANTEE] }, "client_is_grantee"],
+    ["clients including the grantee", { clients: ["did:dimo:eeeeeeeeeeeeeeeeeeeeeeee", GRANTEE] }, "client_is_grantee"],
   ];
   it.each(bad)("%s throws UsageError before any request", async (_n, over, code) => {
     const { ctx, orgHost } = makeCtx();

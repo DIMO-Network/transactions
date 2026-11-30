@@ -14,25 +14,36 @@ type Acct = {
   addressFormat: string;
 };
 const KIND = "ADDRESS_FORMAT_ETHEREUM";
-async function withAddress(i: number): Promise<Acct> {
-  const priv = new Uint8Array(32);
-  priv[31] = i + 1;
+function account(priv: Uint8Array, walletAccountId: string, path: string): Acct {
   const dk = didKeyFromCompressed("secp256k1", secp256k1.getPublicKey(priv, true));
   return {
-    walletAccountId: `acct-${i}`,
+    walletAccountId,
     address: ethAddressFromDidKey(dk),
     publicKey: bytesToHex(secp256k1.getPublicKey(priv, false)),
-    path: `m/44'/60'/0'/0/${i}`,
+    path,
     addressFormat: KIND,
   };
 }
+async function withAddress(i: number): Promise<Acct> {
+  const priv = new Uint8Array(32);
+  priv[31] = i + 1;
+  return account(priv, `acct-${i}`, `m/44'/60'/0'/0/${i}`);
+}
 
-function mock(initial: { wallets: { walletId: string; walletName: string }[]; accounts: Acct[] }) {
-  const state = { ...initial };
+/** The person's own wallet (made at sign-up), listed first: its account sits on car key 0's path. */
+const PERSONAL_WALLET = { walletId: "personal", walletName: "Default Wallet" };
+const PERSONAL = account(new Uint8Array(32).fill(0x42), "personal-0", "m/44'/60'/0'/0/0");
+
+/** A Turnkey mock whose accounts are keyed by walletId. It always holds the person's own wallet. */
+function mock(initial: { wallets: { walletId: string; walletName: string }[]; accounts: Record<string, Acct[]> }) {
+  const state = {
+    wallets: [PERSONAL_WALLET, ...initial.wallets],
+    accounts: { [PERSONAL_WALLET.walletId]: [PERSONAL], ...initial.accounts } as Record<string, Acct[]>,
+  };
   const createWallet = vi.fn(async (input: { parameters: { walletName: string } }) => {
     const first = await withAddress(0);
     state.wallets.push({ walletId: "w1", walletName: input.parameters.walletName });
-    state.accounts.push(first);
+    state.accounts.w1 = [first];
     return {
       activity: {
         id: "a",
@@ -41,37 +52,46 @@ function mock(initial: { wallets: { walletId: string; walletName: string }[]; ac
       },
     };
   });
-  const createWalletAccounts = vi.fn(async (input: { parameters: { accounts: { path: string }[] } }) => {
-    const i = Number(/(\d+)$/.exec(input.parameters.accounts[0]!.path)![1]);
-    const a = await withAddress(i);
-    state.accounts.push(a);
-    return {
-      activity: {
-        id: "a",
-        status: "ACTIVITY_STATUS_COMPLETED",
-        result: { createWalletAccountsResult: { addresses: [a.address] } },
-      },
-    };
-  });
-  const client = {
-    getWallets: vi.fn(async () => ({ wallets: state.wallets })),
-    getWalletAccounts: vi.fn(async (input: { paginationOptions?: { limit?: string; after?: string } }) => {
+  const createWalletAccounts = vi.fn(
+    async (input: { parameters: { walletId: string; accounts: { path: string }[] } }) => {
+      const i = Number(/(\d+)$/.exec(input.parameters.accounts[0]!.path)![1]);
+      const a = await withAddress(i);
+      (state.accounts[input.parameters.walletId] ??= []).push(a);
+      return {
+        activity: {
+          id: "a",
+          status: "ACTIVITY_STATUS_COMPLETED",
+          result: { createWalletAccountsResult: { addresses: [a.address] } },
+        },
+      };
+    }
+  );
+  const getWalletAccounts = vi.fn(
+    async (input: { walletId: string; paginationOptions?: { limit?: string; after?: string } }) => {
+      const list = state.accounts[input.walletId] ?? [];
       const limit = Number(input.paginationOptions?.limit ?? 10);
       const after = input.paginationOptions?.after;
-      const start = after ? state.accounts.findIndex((a) => a.walletAccountId === after) + 1 : 0;
-      return { accounts: state.accounts.slice(start, start + limit) };
-    }),
+      const start = after ? list.findIndex((a) => a.walletAccountId === after) + 1 : 0;
+      return { accounts: list.slice(start, start + limit) };
+    }
+  );
+  const client = {
+    getWallets: vi.fn(async () => ({ wallets: state.wallets })),
+    getWalletAccounts,
     createWallet,
     createWalletAccounts,
   };
-  return { client: client as unknown as TurnkeyClient, createWallet, createWalletAccounts, state };
+  return { client: client as unknown as TurnkeyClient, createWallet, createWalletAccounts, getWalletAccounts, state };
 }
+
+const addressOf = (k: { didKey: string }): string => ethAddressFromDidKey(k.didKey).toLowerCase();
 
 describe("TurnkeyCarCustody", () => {
   it("makes the wallet once, then the next index", async () => {
-    const m = mock({ wallets: [{ walletId: "other", walletName: "x" }], accounts: [] });
+    const m = mock({ wallets: [], accounts: {} });
     const custody = new TurnkeyCarCustody({ client: m.client, organizationId: "sub" });
     expect(await custody.keys()).toEqual([]);
+    expect(m.getWalletAccounts).not.toHaveBeenCalled(); // the person's own wallet is never read
 
     const k0 = await custody.createKey();
     expect(m.createWallet).toHaveBeenCalledTimes(1);
@@ -105,12 +125,13 @@ describe("TurnkeyCarCustody", () => {
 
     expect(k0.didKey).not.toBe(k1.didKey);
     expect((await custody.keys()).map((k) => k.didKey)).toEqual([k0.didKey, k1.didKey]);
+    expect(m.getWalletAccounts.mock.calls.every(([input]) => input.walletId === "w1")).toBe(true);
   });
 
   it("orders keys by path index and ignores other accounts", async () => {
     const [a0, a1, a2] = await Promise.all([withAddress(0), withAddress(1), withAddress(2)]);
     const other = { ...(await withAddress(3)), path: "m/44'/60'/0'/0/3", addressFormat: "ADDRESS_FORMAT_COMPRESSED" };
-    const m = mock({ wallets: [{ walletId: "w1", walletName: "car-custody" }], accounts: [a2, other, a0, a1] });
+    const m = mock({ wallets: [{ walletId: "w1", walletName: "car-custody" }], accounts: { w1: [a2, other, a0, a1] } });
     const custody = new TurnkeyCarCustody({ client: m.client, organizationId: "sub" });
     const keys = await custody.keys();
     expect(keys.map((k) => ethAddressFromDidKey(k.didKey).toLowerCase())).toEqual(
@@ -124,13 +145,13 @@ describe("TurnkeyCarCustody", () => {
 
   it("pages past 10 accounts: keys() returns all 205 in order and createKey makes index 205", async () => {
     const accounts = await Promise.all(Array.from({ length: 205 }, (_, i) => withAddress(i)));
-    const m = mock({ wallets: [{ walletId: "w1", walletName: "car-custody" }], accounts: [...accounts] });
+    const m = mock({ wallets: [{ walletId: "w1", walletName: "car-custody" }], accounts: { w1: [...accounts] } });
     const custody = new TurnkeyCarCustody({ client: m.client, organizationId: "sub" });
     const keys = await custody.keys();
     expect(keys.map((k) => ethAddressFromDidKey(k.didKey).toLowerCase())).toEqual(
       accounts.map((a) => a.address.toLowerCase())
     );
-    const calls = (m.client.getWalletAccounts as unknown as ReturnType<typeof vi.fn>).mock.calls;
+    const calls = m.getWalletAccounts.mock.calls;
     expect(calls[0]![0]).toMatchObject({ paginationOptions: { limit: "100" } });
     expect(calls[1]![0]).toMatchObject({ paginationOptions: { limit: "100", after: "acct-99" } });
 
@@ -140,9 +161,25 @@ describe("TurnkeyCarCustody", () => {
     });
   });
 
+  it("reads only the car-custody wallet: the person's own m/44'/60'/0'/0/0 is never a car key", async () => {
+    const a0 = await withAddress(0);
+    const m = mock({ wallets: [{ walletId: "w1", walletName: "car-custody" }], accounts: { w1: [a0] } });
+    const custody = new TurnkeyCarCustody({ client: m.client, organizationId: "sub" });
+    expect((await custody.keys()).map(addressOf)).toEqual([a0.address.toLowerCase()]);
+    const k1 = await custody.createKey();
+    expect(addressOf(k1)).not.toBe(PERSONAL.address.toLowerCase());
+    const all = (await custody.keys()).map(addressOf);
+    expect(all).toHaveLength(2);
+    expect(all).not.toContain(PERSONAL.address.toLowerCase());
+    expect(m.getWalletAccounts).toHaveBeenCalled();
+    for (const [input] of m.getWalletAccounts.mock.calls) {
+      expect(input).toMatchObject({ organizationId: "sub", walletId: "w1" });
+    }
+  });
+
   it("two concurrent createKey calls take consecutive indexes", async () => {
     const a0 = await withAddress(0);
-    const m = mock({ wallets: [{ walletId: "w1", walletName: "car-custody" }], accounts: [a0] });
+    const m = mock({ wallets: [{ walletId: "w1", walletName: "car-custody" }], accounts: { w1: [a0] } });
     const custody = new TurnkeyCarCustody({ client: m.client, organizationId: "sub" });
     await Promise.all([custody.createKey(), custody.createKey()]);
     const paths = m.createWalletAccounts.mock.calls.map(
@@ -157,14 +194,14 @@ describe("TurnkeyCarCustody", () => {
         { walletId: "a", walletName: "car-custody" },
         { walletId: "b", walletName: "car-custody" },
       ],
-      accounts: [],
+      accounts: {},
     });
     const custody = new TurnkeyCarCustody({ client: m.client, organizationId: "sub" });
     await expect(custody.keys()).rejects.toMatchObject({ code: "wallet_ambiguous" });
   });
 
   it("signs in sha256-text mode", async () => {
-    const m = mock({ wallets: [], accounts: [] });
+    const m = mock({ wallets: [], accounts: {} });
     const signRawPayload = vi.fn(async () => {
       throw new Error("stop");
     });

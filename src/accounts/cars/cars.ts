@@ -16,7 +16,8 @@ import type { CarsContext } from "./index.js";
 /** The collection of a person's control openings, one per car, keyed by the car's DID. */
 export const VEHICLE_CONTROL = "network.dimo.org.vehicleControl";
 
-export type CarEntry = { did: string; finished: boolean };
+/** A car. `error` is why `addCar` left it unfinished: the submit's failure (absent when finished, and from `listCars`). */
+export type CarEntry = { did: string; finished: boolean; error?: unknown };
 
 /** Signs the genesis with the car's custody key and submits it. A DID that exists already counts as submitted. */
 async function submitGenesis(ctx: CarsContext, key: Signer, genesis: UnsignedOperation, did: string): Promise<void> {
@@ -35,7 +36,7 @@ async function submitGenesis(ctx: CarsContext, key: Signer, genesis: UnsignedOpe
  * Adds a car (design 4.3): a new custody key, then the opening written to the person's repository,
  * then the genesis signed by the custody key and submitted. The opening comes first, so a failure
  * never leaves a DID nobody lists. When the submit fails, the car is returned `finished: false`
- * (the opening is kept): `finishCar` repeats the submit. The repository must be open.
+ * with the failure as `error` (the opening is kept): `finishCar` repeats the submit. The repository must be open.
  */
 export async function addCar(ctx: CarsContext): Promise<CarEntry> {
   const key = await ctx.custody.createKey();
@@ -45,8 +46,8 @@ export async function addCar(ctx: CarsContext): Promise<CarEntry> {
   await ctx.orgHost.putRecord(ctx.person, VEHICLE_CONTROL, did, opening);
   try {
     await submitGenesis(ctx, key, genesis, did);
-  } catch {
-    return { did, finished: false };
+  } catch (error) {
+    return { did, finished: false, error };
   }
   return { did, finished: true };
 }
