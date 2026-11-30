@@ -137,13 +137,26 @@ export class OrgHostClient {
     return stored(await this.ok(res));
   }
 
-  /** DELETE /orgs/:org/:collection/:rkey (write). A 404 means it is gone already, which is success. */
+  /** DELETE /orgs/:org/:collection/:rkey (write). A 404 means it is gone already, and so does a 409 whose record reads back tombstoned: both are success. */
   async deleteRecord(org: string, collection: string, rkey: string): Promise<void> {
     const path = `/orgs/${seg("org", org)}/${seg("collection", collection)}/${seg("rkey", rkey)}`;
     const res = await this.request("write", "DELETE", path);
     if (res.status === 404) {
       await res.body?.cancel().catch(() => undefined);
       return;
+    }
+    if (res.status === 409) {
+      // The host answers 409 for a record already tombstoned: a second revoke is success.
+      const conflict = await this.ok(res).then(
+        () => undefined,
+        (e: unknown) => e
+      );
+      const tombstoned = await this.getRecord(org, collection, rkey).then(
+        () => false,
+        (e: unknown) => e instanceof OrgHostError && e.code === "tombstoned"
+      );
+      if (tombstoned) return;
+      throw conflict;
     }
     await this.ok(res);
   }

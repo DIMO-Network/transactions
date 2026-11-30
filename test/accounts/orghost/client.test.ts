@@ -148,17 +148,28 @@ describe("OrgHostClient", () => {
     });
   });
 
-  it("deleteRecord: DELETE with write scope; 404 is success; 409 fails", async () => {
-    const { client, sessions, call } = await setup(
-      json(200, { uri: "u" }),
-      json(404, { error: "not found" }),
-      json(409, { error: "record is already tombstoned" })
-    );
+  it("deleteRecord: DELETE with write scope; 404 is success", async () => {
+    const { client, sessions, call } = await setup(json(200, { uri: "u" }), json(404, { error: "not found" }));
     await client.deleteRecord(ORG, "c", "k");
     expect(sessions).toHaveBeenCalledWith("write");
     expect(call(0)).toMatchObject({ method: "DELETE", url: `${URL_}/orgs/${ORG}/c/k` });
     await client.deleteRecord(ORG, "c", "k");
+  });
+
+  it("deleteRecord: a 409 for a record that reads back tombstoned is success", async () => {
+    const { client, call } = await setup(
+      json(409, { error: "record is already tombstoned" }),
+      json(410, { error: "tombstoned" })
+    );
+    await client.deleteRecord(ORG, "c", "k");
+    expect(call(1)).toMatchObject({ method: "GET", url: `${URL_}/orgs/${ORG}/c/k` });
+  });
+
+  it("deleteRecord: a 409 for a record that is not tombstoned throws the 409", async () => {
+    const { client } = await setup(json(409, { error: "conflict" }), json(200, { uri: "u", value: {} }));
     await expect(client.deleteRecord(ORG, "c", "k")).rejects.toMatchObject({ status: 409 });
+    const again = await setup(json(409, { error: "conflict" }), json(404, { error: "none" }));
+    await expect(again.client.deleteRecord(ORG, "c", "k")).rejects.toMatchObject({ status: 409 });
   });
 
   it("vehicleAccess: GET the vehicle's access entries", async () => {
