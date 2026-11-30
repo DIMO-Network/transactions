@@ -95,10 +95,21 @@ export async function turnkeyWalletDidKey(
   walletAddress: `0x${string}`,
   opts: { walletId?: string } = {}
 ): Promise<string> {
-  const { accounts } = await client.getWalletAccounts({
-    organizationId,
-    ...(opts.walletId ? { walletId: opts.walletId } : {}),
-  });
+  // Turnkey pages the list (10 by default): read 100 at a time until a page comes back short.
+  const accounts: Awaited<ReturnType<TurnkeyClient["getWalletAccounts"]>>["accounts"] = [];
+  for (let after: string | undefined; ; ) {
+    const page = (
+      await client.getWalletAccounts({
+        organizationId,
+        ...(opts.walletId ? { walletId: opts.walletId } : {}),
+        paginationOptions: { limit: "100", ...(after ? { after } : {}) },
+      })
+    ).accounts;
+    accounts.push(...page);
+    const last = page[page.length - 1];
+    if (page.length < 100 || !last || last.walletAccountId === after) break;
+    after = last.walletAccountId;
+  }
   const want = walletAddress.toLowerCase();
   const toDidKey = (raw: string): string =>
     didKeyFromCompressed("secp256k1", secp256k1.Point.fromBytes(hexToBytes(raw.replace(/^0x/i, ""))).toBytes(true));

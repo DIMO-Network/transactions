@@ -216,11 +216,37 @@ describe("turnkeyWalletDidKey", () => {
     expect(client.getWalletAccounts).toHaveBeenCalledWith({
       organizationId: "org",
       walletId: "w1",
+      paginationOptions: { limit: "100" },
     });
     await turnkeyWalletDidKey(client, "org", walletAddress);
     expect(client.getWalletAccounts).toHaveBeenLastCalledWith({
       organizationId: "org",
+      paginationOptions: { limit: "100" },
     });
+  });
+});
+
+describe("turnkeyWalletDidKey paging", () => {
+  it("reads every page of 100 and finds the account on the last", async () => {
+    const filler = Array.from({ length: 100 }, (_, i) => ({
+      walletAccountId: `f${i}`,
+      addressFormat: "ADDRESS_FORMAT_ETHEREUM",
+      address: `0x${i.toString(16).padStart(40, "0")}`,
+    }));
+    const mine = {
+      walletAccountId: "mine",
+      addressFormat: "ADDRESS_FORMAT_ETHEREUM",
+      address: walletAddress,
+      publicKey: bytesToHex(uncompressed),
+    };
+    const getWalletAccounts = vi.fn(async (input: { paginationOptions?: { after?: string } }) => ({
+      accounts: input.paginationOptions?.after ? [mine] : filler,
+    }));
+    const client = { getWalletAccounts } as unknown as TurnkeyClient;
+    expect(await turnkeyWalletDidKey(client, "org", walletAddress)).toBe(didKey);
+    expect(getWalletAccounts).toHaveBeenCalledTimes(2);
+    expect(getWalletAccounts.mock.calls[0]![0]).toMatchObject({ paginationOptions: { limit: "100" } });
+    expect(getWalletAccounts.mock.calls[1]![0]).toMatchObject({ paginationOptions: { limit: "100", after: "f99" } });
   });
 });
 
