@@ -27,10 +27,10 @@ function account(priv: Uint8Array, walletAccountId: string, path: string): Acct 
 async function withAddress(i: number): Promise<Acct> {
   const priv = new Uint8Array(32);
   priv[31] = i + 1;
-  return account(priv, `acct-${i}`, `m/44'/60'/0'/0/${i}`);
+  return account(priv, `acct-${i}`, `m/44'/60'/1'/0/${i}`);
 }
 
-/** The person's own wallet (made at sign-up), listed first: its account sits on car key 0's path. */
+/** The person's own wallet (made at sign-up), listed first: its account sits on m/44'/60'/0'/0/0, which no car key uses. */
 const PERSONAL_WALLET = { walletId: "personal", walletName: "Default Wallet" };
 const PERSONAL = account(new Uint8Array(32).fill(0x42), "personal-0", "m/44'/60'/0'/0/0");
 
@@ -107,7 +107,7 @@ describe("TurnkeyCarCustody", () => {
       {
         curve: "CURVE_SECP256K1",
         pathFormat: "PATH_FORMAT_BIP32",
-        path: "m/44'/60'/0'/0/0",
+        path: "m/44'/60'/1'/0/0",
         addressFormat: "ADDRESS_FORMAT_ETHEREUM",
       },
     ]);
@@ -121,7 +121,7 @@ describe("TurnkeyCarCustody", () => {
     };
     expect(arg1.type).toBe("ACTIVITY_TYPE_CREATE_WALLET_ACCOUNTS");
     expect(arg1.parameters.walletId).toBe("w1");
-    expect(arg1.parameters.accounts[0]).toMatchObject({ path: "m/44'/60'/0'/0/1", curve: "CURVE_SECP256K1" });
+    expect(arg1.parameters.accounts[0]).toMatchObject({ path: "m/44'/60'/1'/0/1", curve: "CURVE_SECP256K1" });
 
     expect(k0.didKey).not.toBe(k1.didKey);
     expect((await custody.keys()).map((k) => k.didKey)).toEqual([k0.didKey, k1.didKey]);
@@ -130,7 +130,7 @@ describe("TurnkeyCarCustody", () => {
 
   it("orders keys by path index and ignores other accounts", async () => {
     const [a0, a1, a2] = await Promise.all([withAddress(0), withAddress(1), withAddress(2)]);
-    const other = { ...(await withAddress(3)), path: "m/44'/60'/0'/0/3", addressFormat: "ADDRESS_FORMAT_COMPRESSED" };
+    const other = { ...(await withAddress(3)), path: "m/44'/60'/1'/0/3", addressFormat: "ADDRESS_FORMAT_COMPRESSED" };
     const m = mock({ wallets: [{ walletId: "w1", walletName: "car-custody" }], accounts: { w1: [a2, other, a0, a1] } });
     const custody = new TurnkeyCarCustody({ client: m.client, organizationId: "sub" });
     const keys = await custody.keys();
@@ -139,7 +139,7 @@ describe("TurnkeyCarCustody", () => {
     );
     await custody.createKey();
     expect((m.createWalletAccounts.mock.calls[0] as unknown[])[0]).toMatchObject({
-      parameters: { accounts: [{ path: "m/44'/60'/0'/0/3" }] },
+      parameters: { accounts: [{ path: "m/44'/60'/1'/0/3" }] },
     });
   });
 
@@ -157,7 +157,7 @@ describe("TurnkeyCarCustody", () => {
 
     await custody.createKey();
     expect((m.createWalletAccounts.mock.calls.at(-1) as unknown[])[0]).toMatchObject({
-      parameters: { accounts: [{ path: "m/44'/60'/0'/0/205" }] },
+      parameters: { accounts: [{ path: "m/44'/60'/1'/0/205" }] },
     });
   });
 
@@ -185,7 +185,7 @@ describe("TurnkeyCarCustody", () => {
     const paths = m.createWalletAccounts.mock.calls.map(
       (c) => ((c as unknown[])[0] as { parameters: { accounts: { path: string }[] } }).parameters.accounts[0]!.path
     );
-    expect(paths).toEqual(["m/44'/60'/0'/0/1", "m/44'/60'/0'/0/2"]);
+    expect(paths).toEqual(["m/44'/60'/1'/0/1", "m/44'/60'/1'/0/2"]);
   });
 
   it("two wallets named car-custody is wallet_ambiguous", async () => {

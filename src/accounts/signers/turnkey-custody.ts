@@ -4,6 +4,7 @@ import { createActivityPoller, type TurnkeyClient } from "@turnkey/http";
 
 import { didKeyFromCompressed, ethAddressFromDidKey } from "../core/index.js";
 import { TurnkeyError } from "../errors.js";
+import { CAR_CUSTODY_WALLET } from "./custody-wallet.js";
 import { TurnkeyWalletSigner } from "./turnkey.js";
 import type { Signer } from "./types.js";
 
@@ -15,12 +16,12 @@ export interface CarCustody {
   keys(): Promise<Signer[]>;
 }
 
-export const CAR_CUSTODY_WALLET = "car-custody";
+export { CAR_CUSTODY_WALLET };
 
 const PAGE = 100;
 type WalletAccount = Awaited<ReturnType<TurnkeyClient["getWalletAccounts"]>>["accounts"][number];
-const PATH = /^m\/44'\/60'\/0'\/0\/(\d+)$/;
-const pathAt = (i: number): string => `m/44'/60'/0'/0/${i}`;
+const PATH = /^m\/44'\/60'\/1'\/0\/(\d+)$/;
+const pathAt = (i: number): string => `m/44'/60'/1'/0/${i}`;
 const accountParams = (i: number) =>
   ({
     curve: "CURVE_SECP256K1",
@@ -32,7 +33,7 @@ const accountParams = (i: number) =>
 /**
  * Car custody in the owner's Turnkey sub-organization: the HD wallet named `car-custody`
  * (created with its first key), one Ethereum account per car at the next free index of
- * `m/44'/60'/0'/0/<i>`. `client` must be stamped by the owner's own session, as person sign-in is,
+ * `m/44'/60'/1'/0/<i>`. `client` must be stamped by the owner's own session, as person sign-in is,
  * so signing shows no extra prompt. Signers sign in `sha256-text` mode.
  *
  * `createKey` calls from one instance run one after another; two instances (or two devices)

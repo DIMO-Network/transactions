@@ -106,8 +106,16 @@ A person's cars and who may read them live in the person's own repository on an 
 
 ```ts
 import {
-  addCar, carAccess, finishCar, listCars, listShares, openRepository, OrgHostClient,
-  revokeShare, shareCar, TurnkeyCarCustody,
+  addCar,
+  carAccess,
+  finishCar,
+  listCars,
+  listShares,
+  openRepository,
+  OrgHostClient,
+  revokeShare,
+  shareCar,
+  TurnkeyCarCustody,
 } from "@dimo-network/transactions/accounts";
 
 const orgHost = new OrgHostClient({
@@ -133,9 +141,9 @@ await revokeShare(ctx, uri);
 
 `addCar` needs an open repository, a session with scope `write`, and the owner's Turnkey session in `custody`. In order: it creates the next custody key (an account of the `car-custody` wallet, created with the first key); draws a salt and writes the opening `{ controller, era: 0, salt }` to `network.dimo.org.vehicleControl` under the car's DID; then signs the car's genesis with the custody key and submits it. The DID is derived from the unsigned genesis, so it is known before anything is written. If the submit fails, `addCar` returns `{ did, finished: false, error }`, where `error` is the submit's failure, and keeps the opening. If the opening write fails, `addCar` rejects and submits nothing. `finishCar` (same context) reads the opening, recomputes the commitment, finds the custody key whose genesis derives the car and submits it; it does nothing when the DID exists, and throws `PolicyError` `custody_key_missing` when this custody holds no such key. `listCars` (scope `read`) lists the opening records; `finished` is whether the directory knows the DID.
 
-`TurnkeyCarCustody` keeps one secp256k1 key per car in the Turnkey wallet named `car-custody`, one Ethereum account per car at the next free `m/44'/60'/0'/0/<i>`. The `TurnkeyClient` must be stamped by the owner's own session. Signers use `sha256-text` mode, as sign-in does. `keys()` lists them oldest first; `createKey()` calls on one instance run one at a time. Two wallets with that name are `TurnkeyError` `wallet_ambiguous`.
+`TurnkeyCarCustody` keeps one secp256k1 key per car in the Turnkey wallet named `car-custody`, one Ethereum account per car (account index 1', so never the person's own `m/44'/60'/0'/0/0`) at the next free `m/44'/60'/1'/0/<i>`. The `TurnkeyClient` must be stamped by the owner's own session. Signers use `sha256-text` mode, as sign-in does. `keys()` lists them oldest first; `createKey()` calls on one instance run one at a time. Two wallets with that name are `TurnkeyError` `wallet_ambiguous`.
 
-`shareCar` (scope `write`) grants read access to one car. It checks its input first and throws `UsageError` before any request for: a `to`, `vehicle` or client that is not a DID (`did_invalid`); `clients` that include `to` (`client_is_grantee`: the grantee is the caller when it exchanges the grant, and dauth refuses a client assertion naming the caller, so leave `clients` out when the app itself is the grantee); no abilities (`abilities_empty`) or one outside `READ_ABILITIES`, such as `command:lock` (`ability_not_grantable`); a `validTo` that is not a valid Date after now, or an empty `purpose` (`validity_invalid`). Validity starts a minute before now, the purpose defaults to `"login"`, and `clients` limits the grant to those apps. `pending` is true when the host parked the write for approval. `revokeShare` deletes a grant by its URI and refuses another repository's (`uri_foreign`) or another collection's (`uri_invalid`) before any request. `listShares` (scope `read`) decodes the grants and skips records it cannot represent. `carAccess` (scope `read`) lists who may reach a car now, as the org host computes it.
+`shareCar` (scope `write`) grants read access to one car. It checks its input first and throws `UsageError` before any request for: a `to`, `vehicle` or client that is not a DID (`did_invalid`); a `to` that is the person's own DID (`self_share`); `clients` that include `to` (`client_is_grantee`: the grantee is the caller when it exchanges the grant, and dauth refuses a client assertion naming the caller, so leave `clients` out when the app itself is the grantee); no abilities (`abilities_empty`) or one outside `READ_ABILITIES`, such as `command:lock` (`ability_not_grantable`); a `validTo` that is not a valid Date after now, or an empty `purpose` (`validity_invalid`). Repeated abilities are sent once, in first-seen order. Validity starts a minute before now, the purpose defaults to `"login"`, and `clients` limits the grant to those apps. `pending` is true when the host parked the write for approval. `revokeShare` deletes a grant by its URI and refuses another repository's (`uri_foreign`) or another collection's (`uri_invalid`) before any request. `listShares` (scope `read`) decodes the grants and skips records it cannot represent. `carAccess` (scope `read`) lists who may reach a car now, as the org host computes it.
 
 ## Persisting keys and the session (browsers)
 
