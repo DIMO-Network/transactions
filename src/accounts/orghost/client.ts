@@ -5,11 +5,13 @@ import { AccountSdkError, UsageError } from "../errors.js";
 
 /**
  * A session whose audience is the org host and whose `scopes` include `scope`. The client
- * calls it once per request (and once more after a 401 "token expired"), so it should cache
- * and sign in again when the cached session expires within 20 s. Tokens last 15 minutes, or
- * 5 when they carry `approve`.
+ * calls it once per request, so it should cache and sign in again when the cached session
+ * expires within 20 s. Tokens last 15 minutes, or 5 when they carry `approve`.
+ *
+ * After a 401 "token expired" the client calls it once more with `{ fresh: true }`. The callback
+ * must then drop its cache and sign in again: returning the cached token would fail the same way.
  */
-export type OrgHostSessions = (scope: Scope) => Promise<Session>;
+export type OrgHostSessions = (scope: Scope, opts?: { fresh?: boolean }) => Promise<Session>;
 
 export type WriteResult = { uri: string; pending?: string; reasons?: string[] };
 
@@ -56,7 +58,7 @@ function seg(what: string, value: string): string {
  * request carries `Authorization: DPoP <token>` and a fresh DPoP proof (htm, htu without the
  * query, ath) from the session's key; `sessions(scope)` supplies the session per request.
  *
- * A 401 whose body says the token expired gets one fresh `sessions(scope)` and one retry.
+ * A 401 whose body says the token expired gets one `sessions(scope, { fresh: true })` and one retry.
  */
 export class OrgHostClient {
   private readonly base: string;
@@ -163,7 +165,7 @@ export class OrgHostClient {
   private async request(scope: Scope, method: string, path: string, body?: unknown): Promise<Response> {
     const url = this.base + path;
     for (let attempt = 0; ; attempt++) {
-      const session = await this.sessions(scope);
+      const session = await (attempt === 0 ? this.sessions(scope) : this.sessions(scope, { fresh: true }));
       const f = authedFetch({ fetchImpl: this.fetchImpl }, session, "org host");
       const init: RequestInit = { method };
       if (body !== undefined) {

@@ -52,7 +52,23 @@ export {
 } from "./auth/dpop.js";
 export { authedFetch } from "./auth/fetch.js";
 export { type Scope, type Session, signIn, type SignInOptions } from "./auth/signin.js";
+export {
+  addCar,
+  carAccess,
+  type CarEntry,
+  type CarsContext,
+  DELEGATION,
+  finishCar,
+  listCars,
+  listShares,
+  openRepository,
+  revokeShare,
+  shareCar,
+  type ShareCarArgs,
+  VEHICLE_CONTROL,
+} from "./cars/index.js";
 export { normalizeUrl, type SdkConfig } from "./config.js";
+export { type CarGrant, READ_ABILITIES, type ReadAbility } from "./core/index.js";
 export { type AuditEntry, type DidDocument, DirectoryClient, type Head } from "./directory/client.js";
 export { verifyAuditLog } from "./directory/verify.js";
 export {
@@ -106,5 +122,6 @@ export {
   TurnkeyWalletSigner,
   type TurnkeyWalletSignerOptions,
 } from "./signers/turnkey.js";
+export { CAR_CUSTODY_WALLET, type CarCustody, TurnkeyCarCustody } from "./signers/turnkey-custody.js";
 export type { Signer } from "./signers/types.js";
 export { WebCryptoP256Signer } from "./signers/webcrypto.js";

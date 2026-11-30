@@ -100,6 +100,43 @@ While the account is the only admin of an org, accounts refuses `DELETE /me` wit
 
 A failure after signing throws `DeleteIncompleteError` (or `DeleteHeadMovedError`); its `pending` (a `PendingDeletion`) finishes the deletion through `resumeDelete` without signing again. A `PendingDeletion` is a bearer credential: its `signedTombstone` deactivates the DID for good, for whoever submits it, as long as the head has not moved, even if the user changes their mind. Keep it on the device only (IndexedDB, the platform keystore); never log it or send it to a server or an error reporter. On the error, `pending` is non-enumerable, so `JSON.stringify(err)` and reporters that copy an error's own fields (Sentry's ExtraErrorData) leave it out.
 
+## Cars and sharing
+
+A person's cars and who may read them live in the person's own repository on an org host. The flows take a `CarsContext`: `person` (the DID), `wallet` (a `Signer` that is a rotation key of the DID), `directory` (`DirectoryClient`), `orgHost` (`OrgHostClient`), `orgHostUrl` (the host the DID will name), `custody` (a `CarCustody`) and an optional `now`.
+
+```ts
+import {
+  addCar, carAccess, finishCar, listCars, listShares, openRepository, OrgHostClient,
+  revokeShare, shareCar, TurnkeyCarCustody,
+} from "@dimo-network/transactions/accounts";
+
+const orgHost = new OrgHostClient({
+  url: orgHostUrl,
+  // A session for the org host audience whose scopes include `scope`. With { fresh: true } (asked
+  // after a 401 "token expired") drop the cache and sign in again.
+  sessions: async (scope, opts) => mySession(scope, opts?.fresh),
+});
+const custody = new TurnkeyCarCustody({ client: turnkeyClient, organizationId: subOrganizationId });
+const ctx = { person: did, wallet, directory, orgHost, orgHostUrl, custody };
+
+await openRepository(ctx); // once per person
+const car = await addCar(ctx); // { did, finished }
+if (!car.finished) await finishCar(ctx, car.did);
+const cars = await listCars(ctx);
+const { uri } = await shareCar(ctx, { vehicle: car.did, to: appDid, abilities: ["telemetry:read"] });
+await listShares(ctx);
+await carAccess(ctx, car.did);
+await revokeShare(ctx, uri);
+```
+
+`openRepository` needs the wallet to sign DID updates and a session with scope `approve` (for the register call). In order: it reads the head and publishes `services.dimo_org_host` (`PolicyError` `service_conflict` when the DID already names another host, before anything is written); registers the person with the org host (a 409 means it is registered: the key is read instead); then publishes the host's P-256 `#dimo_org` key. Each step reads the head first and submits nothing when the head already has it, so a run that stopped anywhere can run again, and a finished repository makes no request. It returns `{ dimoOrgKey }`.
+
+`addCar` needs an open repository, a session with scope `write`, and the owner's Turnkey session in `custody`. In order: it creates the next custody key (an account of the `car-custody` wallet, created with the first key); draws a salt and writes the opening `{ controller, era: 0, salt }` to `network.dimo.org.vehicleControl` under the car's DID; then signs the car's genesis with the custody key and submits it. The DID is derived from the unsigned genesis, so it is known before anything is written. If the submit fails, `addCar` returns `{ did, finished: false }` and keeps the opening. `finishCar` (same context) reads the opening, recomputes the commitment, finds the custody key whose genesis derives the car and submits it; it does nothing when the DID exists, and throws `PolicyError` `custody_key_missing` when this custody holds no such key. `listCars` (scope `read`) lists the opening records; `finished` is whether the directory knows the DID.
+
+`TurnkeyCarCustody` keeps one secp256k1 key per car in the Turnkey wallet named `car-custody`, one Ethereum account per car at the next free `m/44'/60'/0'/0/<i>`. The `TurnkeyClient` must be stamped by the owner's own session. Signers use `sha256-text` mode, as sign-in does. `keys()` lists them oldest first; `createKey()` calls on one instance run one at a time. Two wallets with that name are `TurnkeyError` `wallet_ambiguous`.
+
+`shareCar` (scope `write`) grants read access to one car. It checks its input first and throws `UsageError` before any request for: a `to`, `vehicle` or client that is not a DID (`did_invalid`); no abilities (`abilities_empty`) or one outside `READ_ABILITIES`, such as `command:lock` (`ability_not_grantable`); a `validTo` that is not a valid Date after now, or an empty `purpose` (`validity_invalid`). Validity starts a minute before now, the purpose defaults to `"login"`, and `clients` limits the grant to those apps. `pending` is true when the host parked the write for approval. `revokeShare` deletes a grant by its URI and refuses another repository's (`uri_foreign`) or another collection's (`uri_invalid`) before any request. `listShares` (scope `read`) decodes the grants and skips records it cannot represent. `carAccess` (scope `read`) lists who may reach a car now, as the org host computes it.
+
 ## Persisting keys and the session (browsers)
 
 `WebCryptoP256Signer` and the DPoP key are WebCrypto pairs whose private key is non-extractable. IndexedDB stores `CryptoKey` objects as they are (structured clone) without ever exposing the private key, so persist the pair, not key material:

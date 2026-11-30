@@ -28,7 +28,8 @@ export type PolicyErrorCode =
   | "aliases_not_allowed"
   | "commitment_invalid"
   | "service_invalid"
-  | "service_conflict";
+  | "service_conflict"
+  | "custody_key_missing";
 
 /** An operation would break the person- or org-DID policy (spec §5), or a key failed proof of possession. */
 export class PolicyError extends AccountSdkError {

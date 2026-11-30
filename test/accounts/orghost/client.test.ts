@@ -177,6 +177,8 @@ describe("OrgHostClient", () => {
     );
     expect(await client.getOrg(ORG)).toEqual({ key: KEY });
     expect(sessions).toHaveBeenCalledTimes(2);
+    expect(sessions.mock.calls[0]).toEqual(["read"]);
+    expect(sessions.mock.calls[1]).toEqual(["read", { fresh: true }]);
     expect(call(0).auth).toBe("DPoP tok-read-1");
     expect(call(1).auth).toBe("DPoP tok-read-2");
   });

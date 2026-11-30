@@ -324,7 +324,11 @@ export type UsageErrorCode =
   | "ability_not_grantable"
   | "abilities_empty"
   | "validity_invalid"
-  | "path_segment_invalid";
+  | "path_segment_invalid"
+  | "did_invalid"
+  | "uri_invalid"
+  | "uri_foreign"
+  | "car_unknown";
 
 /** The SDK was called in a way it refuses: a missing scope or config, a misbehaving DpopKey, or a guarded action. */
 export class UsageError extends AccountSdkError {
