@@ -45,7 +45,8 @@ export type EncodingErrorCode =
   | "signature_invalid"
   | "address_invalid"
   | "utf8_invalid"
-  | "control_invalid";
+  | "control_invalid"
+  | "odrl_unsupported";
 
 /** Input that cannot be encoded the way did-directory's Go code encodes it. */
 export class EncodingError extends AccountSdkError {

@@ -1,0 +1,174 @@
+import { UsageError } from "../errors.js";
+import { EncodingError } from "./errors.js";
+
+/**
+ * ODRL for the one shape of grant a person makes: one car, read abilities, a validity window, an
+ * optional purpose, an optional client allowlist. Encodes exactly as did-directory's `odrl.Marshal`
+ * does for a record with `redelegate: {mode: "none"}` and no basis, duties or exclusivity, and refuses
+ * on decode anything this encoder cannot produce, so the SDK never writes a grant it could not read back.
+ */
+
+export const READ_ABILITIES = [
+  "telemetry:read",
+  "location:precise",
+  "location:approximate",
+  "events:read",
+  "documents:read",
+  "raw:read",
+] as const;
+export type ReadAbility = (typeof READ_ABILITIES)[number];
+
+export type CarGrant = {
+  from: string;
+  to: string;
+  vehicle: string;
+  abilities: ReadAbility[];
+  validFrom: Date;
+  validTo?: Date;
+  purpose?: string;
+  clients?: string[];
+  issuedAt: Date;
+};
+
+const CONTEXT_ODRL = "http://www.w3.org/ns/odrl.jsonld";
+const CONTEXT_DIMO = "https://schema.dimo.zone/odrl/v1";
+const PREFIX = "dimo:";
+
+const isReadAbility = (a: unknown): a is ReadAbility => (READ_ABILITIES as readonly unknown[]).includes(a);
+const actionOf = (a: ReadAbility): string => PREFIX + a.replace(":", ".");
+
+/** Go's time.RFC3339Nano in UTC at millisecond precision: no fraction when 0, else trailing zeros trimmed. */
+function formatTime(d: Date): string {
+  return d.toISOString().replace(/\.(\d*?)0*Z$/, (_m, f: string) => (f ? `.${f}Z` : "Z"));
+}
+
+export function encodeCarGrant(g: CarGrant, uri: string): Record<string, unknown> {
+  if (g.abilities.length === 0) throw new UsageError("abilities_empty", "a grant needs at least one ability");
+  for (const a of g.abilities) {
+    if (!isReadAbility(a))
+      throw new UsageError("ability_not_grantable", `ability ${JSON.stringify(a)} cannot be granted`);
+  }
+  if (g.validTo && !(g.validTo.getTime() > g.validFrom.getTime())) {
+    throw new UsageError("validity_invalid", "validTo must be after validFrom");
+  }
+  const constraint: Record<string, unknown>[] = [
+    { leftOperand: "dateTime", operator: "gteq", rightOperand: formatTime(g.validFrom) },
+  ];
+  if (g.validTo) constraint.push({ leftOperand: "dateTime", operator: "lteq", rightOperand: formatTime(g.validTo) });
+  if (g.purpose) constraint.push({ leftOperand: "purpose", operator: "eq", rightOperand: g.purpose });
+  if (g.clients && g.clients.length > 0) {
+    constraint.push({ leftOperand: "dimo:client", operator: "isAnyOf", rightOperand: [...g.clients] });
+  }
+  return {
+    "@context": [CONTEXT_ODRL, CONTEXT_DIMO],
+    "@type": "Agreement",
+    uid: uri,
+    profile: CONTEXT_DIMO,
+    assigner: g.from,
+    assignee: g.to,
+    permission: [{ target: g.vehicle, "@type": "Asset", action: g.abilities.map(actionOf), constraint }],
+    "dimo:redelegate": { mode: "none" },
+    "dcterms:issued": formatTime(g.issuedAt),
+  };
+}
+
+const unsupported = (why: string): never => {
+  throw new EncodingError("odrl_unsupported", `unsupported ODRL policy: ${why}`);
+};
+
+type Obj = Record<string, unknown>;
+const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
+
+function onlyKeys(o: Obj, allowed: readonly string[], where: string): void {
+  for (const k of Object.keys(o)) if (!allowed.includes(k)) unsupported(`${where} has the term ${JSON.stringify(k)}`);
+}
+
+function str(v: unknown, what: string): string {
+  if (typeof v !== "string" || v === "") return unsupported(`${what} must be a non-empty string`);
+  return v;
+}
+
+const TIME = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?Z$/;
+
+/** Parses a Go RFC 3339 UTC time; a fraction finer than a millisecond keeps its milliseconds. */
+function parseTime(v: unknown, what: string): Date {
+  const m = typeof v === "string" ? TIME.exec(v) : null;
+  if (!m) return unsupported(`${what} is not an RFC 3339 UTC time`);
+  const ms = ((m?.[2] ?? "") + "000").slice(0, 3);
+  const d = new Date(`${m?.[1]}.${ms}Z`);
+  if (Number.isNaN(d.getTime())) return unsupported(`${what} is not a valid time`);
+  return d;
+}
+
+function abilityOf(action: unknown): ReadAbility {
+  if (typeof action !== "string" || !action.startsWith(PREFIX))
+    return unsupported(`action ${JSON.stringify(action)} is outside the DIMO profile`);
+  const ability = action.slice(PREFIX.length).replace(".", ":");
+  if (!isReadAbility(ability)) return unsupported(`action ${JSON.stringify(action)} is not a read ability`);
+  return ability;
+}
+
+export function decodeCarGrant(odrl: unknown): CarGrant & { uri: string } {
+  if (!isObj(odrl)) return unsupported("not an object");
+  onlyKeys(
+    odrl,
+    ["@context", "@type", "uid", "profile", "assigner", "assignee", "permission", "dimo:redelegate", "dcterms:issued"],
+    "the policy"
+  );
+  const ctx = odrl["@context"];
+  if (!Array.isArray(ctx) || ctx.length !== 2 || ctx[0] !== CONTEXT_ODRL || ctx[1] !== CONTEXT_DIMO) {
+    unsupported("@context is not the ODRL and DIMO contexts");
+  }
+  if (odrl["@type"] !== "Agreement") unsupported(`policy @type ${JSON.stringify(odrl["@type"])} is not "Agreement"`);
+  if (odrl.profile !== CONTEXT_DIMO) unsupported("profile is not the DIMO profile");
+  const r = odrl["dimo:redelegate"];
+  if (!isObj(r) || Object.keys(r).length !== 1 || r.mode !== "none")
+    unsupported("dimo:redelegate must be {mode: none}");
+
+  const perms = odrl.permission;
+  if (!Array.isArray(perms) || perms.length !== 1 || !isObj(perms[0])) unsupported("expected exactly one permission");
+  const perm = (perms as unknown[])[0] as Obj;
+  onlyKeys(perm, ["target", "@type", "action", "constraint"], "the permission");
+  if (perm["@type"] !== "Asset") unsupported("the target must be a single vehicle (@type Asset)");
+  const vehicle = str(perm.target, "target");
+  if (vehicle.startsWith(PREFIX) && !vehicle.startsWith("did:")) unsupported("the target is not a vehicle");
+  if (!Array.isArray(perm.action) || perm.action.length === 0) unsupported("the permission has no action");
+  const abilities = (perm.action as unknown[]).map(abilityOf);
+
+  if (!Array.isArray(perm.constraint)) unsupported("the permission has no constraints");
+  let validFrom: Date | undefined;
+  let validTo: Date | undefined;
+  let purpose: string | undefined;
+  let clients: string[] | undefined;
+  for (const c of perm.constraint as unknown[]) {
+    if (!isObj(c)) return unsupported("a constraint is not an object");
+    onlyKeys(c, ["leftOperand", "operator", "rightOperand"], "a constraint");
+    const { leftOperand: left, operator: op, rightOperand: right } = c;
+    if (left === "dateTime" && op === "gteq" && validFrom === undefined) validFrom = parseTime(right, "validity start");
+    else if (left === "dateTime" && op === "lteq" && validTo === undefined) validTo = parseTime(right, "validity end");
+    else if (left === "purpose" && op === "eq" && purpose === undefined) purpose = str(right, "purpose");
+    else if (left === "dimo:client" && op === "isAnyOf" && clients === undefined) {
+      if (!Array.isArray(right) || right.length === 0) return unsupported("dimo:client must be a non-empty list");
+      clients = right.map((x) => str(x, "a client"));
+    } else
+      unsupported(
+        `constraint ${JSON.stringify(left)} ${JSON.stringify(op)} is not one this SDK writes (or is repeated)`
+      );
+  }
+  if (!validFrom) return unsupported("the grant has no validity start");
+  if (validTo && validTo.getTime() <= validFrom.getTime()) unsupported("validity end is not after its start");
+
+  const grant: CarGrant & { uri: string } = {
+    from: str(odrl.assigner, "assigner"),
+    to: str(odrl.assignee, "assignee"),
+    vehicle,
+    abilities,
+    validFrom,
+    issuedAt: parseTime(odrl["dcterms:issued"], "dcterms:issued"),
+    uri: str(odrl.uid, "uid"),
+  };
+  if (validTo) grant.validTo = validTo;
+  if (purpose) grant.purpose = purpose;
+  if (clients) grant.clients = clients;
+  return grant;
+}

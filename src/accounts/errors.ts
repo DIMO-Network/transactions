@@ -320,7 +320,10 @@ export type UsageErrorCode =
   | "key_pair_invalid"
   | "last_passkey"
   | "address_invalid"
-  | "timeout_invalid";
+  | "timeout_invalid"
+  | "ability_not_grantable"
+  | "abilities_empty"
+  | "validity_invalid";
 
 /** The SDK was called in a way it refuses: a missing scope or config, a misbehaving DpopKey, or a guarded action. */
 export class UsageError extends AccountSdkError {

@@ -4,6 +4,7 @@ export { controlCommitment, type ControlOpening, newControlSalt, verifyControlOp
 export { type DecodedDidKey, decodeDidKey, didKeyFromCompressed, ethAddressFromDidKey } from "./didkey.js";
 export { computeCid, deriveDid, encodeOperationCbor, encodeSigningPayload } from "./encoding.js";
 export { AccountSdkError, EncodingError, type EncodingErrorCode, PolicyError, type PolicyErrorCode } from "./errors.js";
+export { type CarGrant, decodeCarGrant, encodeCarGrant, READ_ABILITIES, type ReadAbility } from "./odrl.js";
 export {
   buildAddKey,
   buildGenesis,
