@@ -42,7 +42,12 @@ function formatTime(d: Date): string {
   return d.toISOString().replace(/\.(\d*?)0*Z$/, (_m, f: string) => (f ? `.${f}Z` : "Z"));
 }
 
-export function encodeCarGrant(g: CarGrant, uri: string): Record<string, unknown> {
+/**
+ * `uri` is the policy's own address (`uid`). Omit it for a policy the org host will store: the host
+ * refuses a `uid` that differs from where it writes the record and stamps the real one when empty,
+ * so the output then has no `uid` key (Go's omitempty).
+ */
+export function encodeCarGrant(g: CarGrant, uri?: string): Record<string, unknown> {
   if (g.abilities.length === 0) throw new UsageError("abilities_empty", "a grant needs at least one ability");
   for (const a of g.abilities) {
     if (!isReadAbility(a))
@@ -62,7 +67,7 @@ export function encodeCarGrant(g: CarGrant, uri: string): Record<string, unknown
   return {
     "@context": [CONTEXT_ODRL, CONTEXT_DIMO],
     "@type": "Agreement",
-    uid: uri,
+    ...(uri ? { uid: uri } : {}),
     profile: CONTEXT_DIMO,
     assigner: g.from,
     assignee: g.to,

@@ -29,6 +29,13 @@ describe("shareCar", () => {
     expect(shares[0]!.validTo).toEqual(validTo);
   });
 
+  it("sends a body with no uid", async () => {
+    const { ctx, orgHost } = makeCtx();
+    await shareCar(ctx, base);
+    const body = orgHost.createRecord.mock.calls[0]![2] as Record<string, unknown>;
+    expect("uid" in body).toBe(false);
+  });
+
   it("reports a parked write as pending", async () => {
     const { ctx, orgHost } = makeCtx();
     orgHost.createRecord.mockResolvedValueOnce({ uri: "at://x/y/z", pending: "p1" } as never);

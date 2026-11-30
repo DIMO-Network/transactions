@@ -74,6 +74,14 @@ describe("ODRL codec against the Go fixture", () => {
       expect(decodeCarGrant(c.odrl)).toEqual({ ...grant, uri: c.uri });
     });
   }
+  for (const c of fixture.cases) {
+    it(`${c.name}: without a uri the output has no uid and is otherwise the fixture`, () => {
+      const out = clone(encodeCarGrant(fromRecord(c.record)));
+      expect("uid" in out).toBe(false);
+      const { uid: _uid, ...rest } = c.odrl as Record<string, unknown>;
+      expect(out).toEqual(rest);
+    });
+  }
   it("READ_ABILITIES matches the all-read-abilities case", () => {
     const all = fixture.cases.find((c) => c.name === "all-read-abilities");
     expect([...READ_ABILITIES]).toEqual(all?.record.abilities);

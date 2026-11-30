@@ -6,13 +6,20 @@ import { describe, expect, it, vi } from "vitest";
 import { didKeyFromCompressed, ethAddressFromDidKey } from "../../../src/accounts/core/index.js";
 import { TurnkeyCarCustody } from "../../../src/accounts/signers/turnkey-custody.js";
 
-type Acct = { address: string; publicKey: string; path: string; addressFormat: string };
+type Acct = {
+  walletAccountId: string;
+  address: string;
+  publicKey: string;
+  path: string;
+  addressFormat: string;
+};
 const KIND = "ADDRESS_FORMAT_ETHEREUM";
 async function withAddress(i: number): Promise<Acct> {
   const priv = new Uint8Array(32);
   priv[31] = i + 1;
   const dk = didKeyFromCompressed("secp256k1", secp256k1.getPublicKey(priv, true));
   return {
+    walletAccountId: `acct-${i}`,
     address: ethAddressFromDidKey(dk),
     publicKey: bytesToHex(secp256k1.getPublicKey(priv, false)),
     path: `m/44'/60'/0'/0/${i}`,
@@ -48,7 +55,12 @@ function mock(initial: { wallets: { walletId: string; walletName: string }[]; ac
   });
   const client = {
     getWallets: vi.fn(async () => ({ wallets: state.wallets })),
-    getWalletAccounts: vi.fn(async () => ({ accounts: state.accounts })),
+    getWalletAccounts: vi.fn(async (input: { paginationOptions?: { limit?: string; after?: string } }) => {
+      const limit = Number(input.paginationOptions?.limit ?? 10);
+      const after = input.paginationOptions?.after;
+      const start = after ? state.accounts.findIndex((a) => a.walletAccountId === after) + 1 : 0;
+      return { accounts: state.accounts.slice(start, start + limit) };
+    }),
     createWallet,
     createWalletAccounts,
   };
@@ -107,6 +119,24 @@ describe("TurnkeyCarCustody", () => {
     await custody.createKey();
     expect((m.createWalletAccounts.mock.calls[0] as unknown[])[0]).toMatchObject({
       parameters: { accounts: [{ path: "m/44'/60'/0'/0/3" }] },
+    });
+  });
+
+  it("pages past 10 accounts: keys() returns all 205 in order and createKey makes index 205", async () => {
+    const accounts = await Promise.all(Array.from({ length: 205 }, (_, i) => withAddress(i)));
+    const m = mock({ wallets: [{ walletId: "w1", walletName: "car-custody" }], accounts: [...accounts] });
+    const custody = new TurnkeyCarCustody({ client: m.client, organizationId: "sub" });
+    const keys = await custody.keys();
+    expect(keys.map((k) => ethAddressFromDidKey(k.didKey).toLowerCase())).toEqual(
+      accounts.map((a) => a.address.toLowerCase())
+    );
+    const calls = (m.client.getWalletAccounts as unknown as ReturnType<typeof vi.fn>).mock.calls;
+    expect(calls[0]![0]).toMatchObject({ paginationOptions: { limit: "100" } });
+    expect(calls[1]![0]).toMatchObject({ paginationOptions: { limit: "100", after: "acct-99" } });
+
+    await custody.createKey();
+    expect((m.createWalletAccounts.mock.calls.at(-1) as unknown[])[0]).toMatchObject({
+      parameters: { accounts: [{ path: "m/44'/60'/0'/0/205" }] },
     });
   });
 

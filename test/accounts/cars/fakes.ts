@@ -80,8 +80,12 @@ export function fakeOrgHost(events: Events, opts: { registered?: boolean } = {})
     createRecord: vi.fn(async (org: string, c: string, body: unknown) => {
       const rkey = `3k${++n}`;
       events.push(`create ${c}`);
-      coll(c).set(rkey, { uri: `at://${org}/${c}/${rkey}`, rkey, record: body, committedBy: org });
-      return { uri: `at://${org}/${c}/${rkey}` };
+      const uri = `at://${org}/${c}/${rkey}`;
+      // Like the real host: an empty uid is stamped with the record's address, a different one is refused.
+      const given = (body as { uid?: string }).uid;
+      if (given !== undefined && given !== uri) throw new Error("uid differs from the record address");
+      coll(c).set(rkey, { uri, rkey, record: { ...(body as object), uid: uri }, committedBy: org });
+      return { uri };
     }),
     listRecords: vi.fn(async (_org: string, c: string) => [...coll(c).values()]),
     getRecord: vi.fn(async (_org: string, c: string, rkey: string) => coll(c).get(rkey) ?? null),

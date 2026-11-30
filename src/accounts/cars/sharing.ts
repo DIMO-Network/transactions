@@ -64,8 +64,8 @@ export async function shareCar(ctx: CarsContext, args: ShareCarArgs): Promise<{ 
     ...(args.validTo ? { validTo: args.validTo } : {}),
     ...(args.clients && args.clients.length > 0 ? { clients: [...args.clients] } : {}),
   };
-  // The host picks the record key, so the uid is a stand-in for the record's own URI.
-  const body = encodeCarGrant(grant, `at://${ctx.person}/${DELEGATION}/`);
+  // No uid: the host picks the record key and stamps the policy's uid with the record's URI.
+  const body = encodeCarGrant(grant);
   const res = await ctx.orgHost.createRecord(ctx.person, DELEGATION, body);
   return { uri: res.uri, pending: res.pending !== undefined };
 }
