@@ -144,4 +144,13 @@ describe("error hierarchy", () => {
       .filter((f) => /new (Error|AggregateError|TypeError)\(/.test(readFileSync(f, "utf8")));
     expect(offenders).toEqual([]);
   });
+
+  // Apps bundle ./accounts for browsers, which have no Node globals: a bare Buffer
+  // throws a ReferenceError there that tests under Node never see.
+  it("src never uses Node's global Buffer", () => {
+    const offenders = files(join(__dirname, "../../src/accounts"))
+      .filter((f) => f.endsWith(".ts"))
+      .filter((f) => /(?<![\w$.])Buffer\s*[.(]/.test(readFileSync(f, "utf8")));
+    expect(offenders).toEqual([]);
+  });
 });

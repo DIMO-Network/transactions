@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { openRepository } from "../../../src/accounts/cars/index.js";
 import { PolicyError } from "../../../src/accounts/core/index.js";
@@ -55,6 +55,24 @@ describe("openRepository", () => {
     await expect(openRepository(fresh.ctx)).rejects.toBeInstanceOf(PolicyError);
     expect(fresh.orgHost.register).not.toHaveBeenCalled();
     expect(fresh.events).toEqual([]);
+  });
+
+  // Browsers have no Buffer. Only Buffer.compare is hidden: cborg picks Buffer or
+  // TextEncoder when it loads, so removing Buffer now would break it, not this code.
+  it("never calls Buffer.compare (browsers have no Buffer)", async () => {
+    const { ctx, events } = makeCtx();
+    vi.stubGlobal(
+      "Buffer",
+      new Proxy(Buffer, { get: (t, p, r) => (p === "compare" ? undefined : Reflect.get(t, p, r)) })
+    );
+    try {
+      expect(await openRepository(ctx)).toEqual({ dimoOrgKey: DIMO_ORG });
+      events.length = 0;
+      expect(await openRepository(ctx)).toEqual({ dimoOrgKey: DIMO_ORG });
+      expect(events).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("refuses a wallet that is not a rotation key", async () => {

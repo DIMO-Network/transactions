@@ -19,8 +19,12 @@ function unchanged(head: Operation, cid: string): UnsignedOperation {
   return { ...rest, prev: cid };
 }
 
-const same = (a: UnsignedOperation, b: UnsignedOperation): boolean =>
-  Buffer.compare(encodeSigningPayload(a), encodeSigningPayload(b)) === 0;
+/** Byte equality of the two signing payloads. No Node globals: apps run this in browsers. */
+const same = (a: UnsignedOperation, b: UnsignedOperation): boolean => {
+  const x = encodeSigningPayload(a);
+  const y = encodeSigningPayload(b);
+  return x.length === y.length && x.every((v, i) => v === y[i]);
+};
 
 /**
  * Reads the head, builds the next operation, and signs and submits it only when it differs from the
