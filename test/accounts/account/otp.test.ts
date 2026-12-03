@@ -64,6 +64,14 @@ describe("buildLoginSignatureMessage", () => {
   it.each([
     ["not a JWT", "nope"],
     ["a payload that is not base64url", "e30.!!!.sig"],
+    // Proper base64url, as the login decodes it: standard base64's + and / are not in it.
+    [
+      "a payload in standard base64 (+ or /)",
+      `e30.${base64urlnopad
+        .encode(utf8ToBytes(JSON.stringify({ id: "t", public_key: SESSION_PUB, c: "???>>>~~~" })))
+        .replace(/-/g, "+")
+        .replace(/_/g, "/")}.sig`,
+    ],
     ["a payload that is not JSON", payload(base64urlnopad.encode(utf8ToBytes("not json")))],
     ["a payload that is not an object", payload([1])],
     ["no public_key", payload({ id: "t" })],

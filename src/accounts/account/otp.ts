@@ -56,9 +56,11 @@ export function verificationTokenClaims(verificationToken: string): { id: string
   };
   const part = typeof verificationToken === "string" ? verificationToken.split(".")[1] : undefined;
   if (!part) return refuse("not a JWT");
+  // Proper base64url, as the login decodes it. @turnkey/core reads the payload with atob, which
+  // throws on - and _: for a payload with neither, both decode the same bytes.
+  if (!/^[A-Za-z0-9_-]+$/.test(part)) return refuse("the payload is not base64url");
   let claims: unknown;
   try {
-    // base64url, or base64: @turnkey/core reads the payload with atob, which takes base64.
     const b64 = part.replace(/-/g, "+").replace(/_/g, "/");
     const bytes = base64.decode(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
     claims = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
@@ -79,6 +81,7 @@ export function verificationTokenClaims(verificationToken: string): { id: string
  * `{"login":{"publicKey":<sessionPublicKey>},"tokenId":<token id>,"type":"USAGE_TYPE_LOGIN"}`
  * (an empty sessionPublicKey falls back to the token's public_key, as core's does). The SDK
  * keeps its own copy so it doesn't depend on `@turnkey/core`; a test pins it to core's output.
+ * It reads the token payload as proper base64url, where core's atob throws on - and _.
  * A token without `id` and `public_key` claims is UsageError `token_invalid`.
  */
 export function buildLoginSignatureMessage(verificationToken: string, sessionPublicKey: string): string {
