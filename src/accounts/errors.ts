@@ -330,7 +330,8 @@ export type UsageErrorCode =
   | "uri_foreign"
   | "car_unknown"
   | "client_is_grantee"
-  | "self_share";
+  | "self_share"
+  | "token_invalid";
 
 /** The SDK was called in a way it refuses: a missing scope or config, a misbehaving DpopKey, or a guarded action. */
 export class UsageError extends AccountSdkError {
