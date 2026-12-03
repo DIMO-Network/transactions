@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { claimDid } from "../../src/accounts/account/claim.js";
 import { deleteAccount } from "../../src/accounts/account/delete.js";
 import { addDeviceKey } from "../../src/accounts/account/keys.js";
-import { requestEmailCode } from "../../src/accounts/account/login.js";
+import { loginWithEmail, requestEmailCode } from "../../src/accounts/account/login.js";
 import { generateDpopKey } from "../../src/accounts/auth/dpop.js";
 import { authedFetch } from "../../src/accounts/auth/fetch.js";
 import { signIn } from "../../src/accounts/auth/signin.js";
@@ -14,28 +14,50 @@ import type { SdkConfig } from "../../src/accounts/config.js";
 import { ethAddressFromDidKey } from "../../src/accounts/core/index.js";
 import { DirectoryClient } from "../../src/accounts/directory/client.js";
 import { WebCryptoP256Signer } from "../../src/accounts/signers/webcrypto.js";
+import { fakeEnclave, tokenClaims, verificationToken } from "./fake-otp.js";
 import { cfgFor, fakeDauth, FakeDirectory, json, k1Signer, router, strictReceiver } from "./helpers.js";
 
+vi.mock("@turnkey/crypto", async (importOriginal) =>
+  (await import("./fake-otp.js")).withTestEnclaveSigner(await importOriginal())
+);
+
 afterEach(() => vi.unstubAllGlobals());
+
+const enclave = fakeEnclave();
 
 async function world() {
   const dir = new FakeDirectory();
   const routes = router({
     [dir.base]: dir.fetch,
     "https://dauth.test": fakeDauth(),
-    "https://accounts.test": async (_url, init) =>
-      init.method === "POST"
-        ? json({ codeId: "c1" }, 202)
-        : init.method === "PUT"
+    "https://accounts.test": async (url, init) =>
+      url.endsWith("/email-codes/verify")
+        ? json({
+            verificationToken: verificationToken(
+              tokenClaims((await enclave.open(JSON.parse(init.body as string).encryptedOtpBundle)).public_key)
+            ),
+          })
+        : url.endsWith("/login/email")
           ? json({
-              did: "did:dimo:x",
-              email: "a@b.c",
-              emailVerified: true,
               subOrganizationId: "so",
               walletAddress: "0x" + "ab".repeat(20),
-              smartAccount: null,
+              did: null,
+              session: "s",
+              emailVerified: true,
+              otherCredentials: false,
             })
-          : new Response(null, { status: 204 }),
+          : init.method === "POST"
+            ? json({ codeId: "c1", encryptionTarget: enclave.encryptionTarget }, 202)
+            : init.method === "PUT"
+              ? json({
+                  did: "did:dimo:x",
+                  email: "a@b.c",
+                  emailVerified: true,
+                  subOrganizationId: "so",
+                  walletAddress: "0x" + "ab".repeat(20),
+                  smartAccount: null,
+                })
+              : new Response(null, { status: 204 }),
   });
   return { dir, strict: strictReceiver(routes as unknown as typeof fetch) };
 }
@@ -86,9 +108,11 @@ describe.each(modes)("fetch is called unbound via %s", (_mode, mk) => {
 
   it("login", async () => {
     const { strict } = await world();
-    expect(await requestEmailCode(mk(strict), { email: "a@b.c" })).toEqual({
-      codeId: "c1",
-    });
+    const cfg = mk(strict);
+    const { codeId, encryptionTarget } = await requestEmailCode(cfg, { email: "a@b.c" });
+    expect(codeId).toBe("c1");
+    const r = await loginWithEmail(cfg, { email: "a@b.c", codeId, code: "123456", encryptionTarget });
+    expect(r.session).toBe("s");
   });
 
   it("claim", async () => {

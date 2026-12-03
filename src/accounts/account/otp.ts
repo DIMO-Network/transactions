@@ -2,7 +2,9 @@ import { p256 } from "@noble/curves/nist.js";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { base64 } from "@scure/base";
 
-import { UsageError } from "../errors.js";
+import { normalizeUrl, type SdkConfig, send, unboundFetch } from "../config.js";
+import { AccountsError, TurnkeyError, UsageError } from "../errors.js";
+import { accountsJson } from "./response.js";
 
 /**
  * A P-256 key pair in Turnkey's API-key form: `privateKey` is the 32-byte scalar in hex,
@@ -95,4 +97,101 @@ export function buildLoginSignatureMessage(verificationToken: string, sessionPub
  */
 export function signRawP256(message: string, privateKey: string): string {
   return bytesToHex(p256.sign(utf8ToBytes(message), hexToBytes(privateKey), { lowS: false }));
+}
+
+/** OTP_LOGIN_V2's `clientSignature`: the token's key signing buildLoginSignatureMessage. */
+export interface ClientSignature {
+  /** The verification token's `public_key`, as the token names it. */
+  publicKey: string;
+  scheme: "CLIENT_SIGNATURE_SCHEME_API_P256";
+  message: string;
+  /** signRawP256(message) with the session key. */
+  signature: string;
+}
+
+/** What an emailed code proves, ready for POST /api/v2/login/email or /api/v2/accounts. */
+export interface EmailCodeProof {
+  verificationToken: string;
+  sessionKey: SessionKeyPair;
+  clientSignature: ClientSignature;
+}
+
+export interface EmailCodeArgs {
+  email: string;
+  codeId: string;
+  /** The code the person typed. It is sealed on the device and never sent as it is. */
+  code: string;
+  /** requestEmailCode's `encryptionTarget` for this `codeId`. */
+  encryptionTarget: string;
+  /** The key the token is bound to and the session will be; a fresh P-256 pair by default. */
+  sessionKey?: SessionKeyPair;
+}
+
+/** Two hex P-256 public keys (compressed or not) that are the same point. */
+function sameP256Key(a: string, b: string): boolean {
+  try {
+    return p256.Point.fromHex(a).equals(p256.Point.fromHex(b));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Seal `code` and the session public key to Turnkey's enclave (`@turnkey/crypto`
+ * encryptOtpCodeToBundle, which first checks the enclave's signature on the target).
+ */
+async function sealCode(code: string, encryptionTarget: string, publicKey: string): Promise<string> {
+  // Loaded on first use: an app's bundler can keep it out of screens that never seal a code.
+  const { encryptOtpCodeToBundle } = await import("@turnkey/crypto");
+  try {
+    return await encryptOtpCodeToBundle(code, encryptionTarget, publicKey);
+  } catch (cause) {
+    throw new TurnkeyError(
+      "encryption_target_invalid",
+      "the email code's encryption target is not one Turnkey's enclave signed; request a new code",
+      { cause }
+    );
+  }
+}
+
+/**
+ * Steps 2 and 4 of the code flow, on the device: seal the code with the session key, trade
+ * the sealed bundle at POST /api/v2/email-codes/verify for a verification token bound to that
+ * key, and sign the login message with it. Nothing is sent before the session key and the
+ * encryption target check out (UsageError `key_pair_invalid`, TurnkeyError
+ * `encryption_target_invalid`). A token that is not bound to the session key is AccountsError
+ * `invalid_response`, and nothing is signed for it.
+ */
+export async function proveEmailCode(cfg: SdkConfig, args: EmailCodeArgs): Promise<EmailCodeProof> {
+  const sessionKey = sessionKeyPair(args.sessionKey);
+  const encryptedOtpBundle = await sealCode(args.code, args.encryptionTarget, sessionKey.publicKey);
+  const res = await send(unboundFetch(cfg), "accounts", `${normalizeUrl(cfg.accountsUrl)}/api/v2/email-codes/verify`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: args.email, codeId: args.codeId, encryptedOtpBundle }),
+  });
+  const { verificationToken } = await accountsJson<{ verificationToken: string }>(
+    res,
+    (b) => typeof b.verificationToken === "string"
+  );
+  let claims: { public_key: string };
+  try {
+    claims = verificationTokenClaims(verificationToken);
+  } catch {
+    throw new AccountsError("invalid_response", res.status, "the verification token has no id and public_key claims");
+  }
+  if (!sameP256Key(claims.public_key, sessionKey.publicKey)) {
+    throw new AccountsError("invalid_response", res.status, "the verification token is bound to another key");
+  }
+  const message = buildLoginSignatureMessage(verificationToken, sessionKey.publicKey);
+  return {
+    verificationToken,
+    sessionKey,
+    clientSignature: {
+      publicKey: claims.public_key,
+      scheme: "CLIENT_SIGNATURE_SCHEME_API_P256",
+      message,
+      signature: signRawP256(message, sessionKey.privateKey),
+    },
+  };
 }

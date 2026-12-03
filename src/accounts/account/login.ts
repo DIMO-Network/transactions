@@ -4,18 +4,26 @@ import { normalizeUrl, type SdkConfig, send, unboundFetch } from "../config.js";
 import { TurnkeyError } from "../errors.js";
 import { listWalletAccounts } from "../signers/wallet-accounts.js";
 import { lookupByWallet } from "./accounts.js";
+import { type EmailCodeArgs, proveEmailCode, type SessionKeyPair } from "./otp.js";
 import { accountsJson } from "./response.js";
 
 export type LoginResult = {
   subOrganizationId: string;
   walletAddress: `0x${string}`;
   did: string | null;
-  credentialBundle?: string;
 };
 
 /**
- * loginWithEmail's answer (POST /api/v2/login/email, cross-repo contract 2): LoginResult plus
- * two facts about the account, for the app to check before the user relies on it.
+ * loginWithEmail's answer (POST /api/v2/login/email, cross-repo contract 2): LoginResult, the
+ * Turnkey session, and two facts about the account, for the app to check before the user
+ * relies on it.
+ * - `session`: OTP_LOGIN_V2's session JWT. `sessionKey` is now an expiring API key of the
+ *   account's Turnkey user: stamp Turnkey requests with it (`@turnkey/api-key-stamper`'s
+ *   ApiKeyStamper with `apiPublicKey: sessionKey.publicKey`, `apiPrivateKey:
+ *   sessionKey.privateKey`). The JWT carries the expiry and the ids. Keep the private key on
+ *   the device.
+ * - `sessionKey`: the key pair the code was sealed with and the session is (the one given, or
+ *   a fresh one).
  * - `emailVerified`: the account's email was proven. false means the account was created
  *   without proof of the inbox, so whoever logs in now may not be whoever made it.
  * - `otherCredentials`: the account's sub-org holds a passkey or API key that this login
@@ -26,58 +34,78 @@ export type LoginResult = {
  * they link vehicles or receive funds.
  */
 export type EmailLoginResult = LoginResult & {
+  session: string;
+  sessionKey: SessionKeyPair;
   emailVerified: boolean;
   otherCredentials: boolean;
 };
+
+/** Where accounts sends the code: the account's email (default) or the phone Turnkey holds for it. */
+export type EmailCodeChannel = "email" | "sms";
 
 const isAddress = (v: unknown): v is `0x${string}` => typeof v === "string" && /^0x[0-9a-fA-F]{40}$/.test(v);
 
 const isLoginResult = (b: Record<string, unknown>): boolean =>
   typeof b.subOrganizationId === "string" &&
   isAddress(b.walletAddress) &&
-  (b.did === null || typeof b.did === "string") &&
-  (b.credentialBundle === undefined || typeof b.credentialBundle === "string");
+  (b.did === null || typeof b.did === "string");
 
 // Both flags are required: a missing one is invalid_response, never a reassuring default.
 const isEmailLoginResult = (b: Record<string, unknown>): boolean =>
-  isLoginResult(b) && typeof b.emailVerified === "boolean" && typeof b.otherCredentials === "boolean";
+  isLoginResult(b) &&
+  typeof b.session === "string" &&
+  typeof b.emailVerified === "boolean" &&
+  typeof b.otherCredentials === "boolean";
 
-/** Ask accounts to email a one-time code. */
-export async function requestEmailCode(cfg: SdkConfig, args: { email: string }): Promise<{ codeId: string }> {
+/**
+ * Ask accounts to send a one-time code (POST /api/v2/email-codes). accounts answers the same
+ * way whether or not anything was sent. `encryptionTarget` is Turnkey's signed target that
+ * loginWithEmail (or createAccount) seals the code to: keep it with `codeId`.
+ */
+export async function requestEmailCode(
+  cfg: SdkConfig,
+  args: { email: string; channel?: EmailCodeChannel }
+): Promise<{ codeId: string; encryptionTarget: string }> {
   const res = await send(unboundFetch(cfg), "accounts", `${normalizeUrl(cfg.accountsUrl)}/api/v2/email-codes`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ email: args.email }),
+    body: JSON.stringify({ email: args.email, ...(args.channel !== undefined ? { channel: args.channel } : {}) }),
   });
-  const { codeId } = await accountsJson<{ codeId: string }>(res, (b) => typeof b.codeId === "string");
-  return { codeId };
+  const { codeId, encryptionTarget } = await accountsJson<{ codeId: string; encryptionTarget: string }>(
+    res,
+    (b) => typeof b.codeId === "string" && typeof b.encryptionTarget === "string"
+  );
+  return { codeId, encryptionTarget };
 }
 
 /**
- * Log in (or recover) with the emailed code; returns a Turnkey credential bundle for the
- * session key, and `emailVerified` / `otherCredentials` (see EmailLoginResult). An answer
- * without both booleans is AccountsError `invalid_response`.
+ * Log in (or recover) with the code from requestEmailCode, on Turnkey's current OTP flow.
+ * On the device, the SDK seals the code and the session public key to Turnkey's enclave
+ * (`encryptionTarget`), trades the sealed bundle at POST /api/v2/email-codes/verify for a
+ * verification token bound to the session key, signs the login message with that key, and
+ * sends token and signature to POST /api/v2/login/email. The code itself never leaves the
+ * device. `sessionKey` defaults to a fresh P-256 pair.
+ *
+ * Returns accounts' answer with `session` and the `sessionKey` (see EmailLoginResult). An
+ * answer without `session` and both booleans is AccountsError `invalid_response`. Errors
+ * before anything is sent: UsageError `key_pair_invalid` (a bad `sessionKey`), TurnkeyError
+ * `encryption_target_invalid` (a target Turnkey's enclave didn't sign).
  */
-export async function loginWithEmail(
-  cfg: SdkConfig,
-  args: {
-    email: string;
-    codeId: string;
-    code: string;
-    sessionPublicKey: string;
-  }
-): Promise<EmailLoginResult> {
+export async function loginWithEmail(cfg: SdkConfig, args: EmailCodeArgs): Promise<EmailLoginResult> {
+  const { verificationToken, sessionKey, clientSignature } = await proveEmailCode(cfg, args);
   const res = await send(unboundFetch(cfg), "accounts", `${normalizeUrl(cfg.accountsUrl)}/api/v2/login/email`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       email: args.email,
       codeId: args.codeId,
-      code: args.code,
-      sessionPublicKey: args.sessionPublicKey,
+      verificationToken,
+      sessionPublicKey: sessionKey.publicKey,
+      clientSignature,
     }),
   });
-  return accountsJson<EmailLoginResult>(res, isEmailLoginResult);
+  const body = await accountsJson<Omit<EmailLoginResult, "sessionKey">>(res, isEmailLoginResult);
+  return { ...body, sessionKey };
 }
 
 /**

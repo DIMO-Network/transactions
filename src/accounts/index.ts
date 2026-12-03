@@ -23,12 +23,14 @@ export {
 } from "./account/delete.js";
 export { addDeviceKey, type KeyChangeArgs, removeDeviceKey, setAliases } from "./account/keys.js";
 export {
+  type EmailCodeChannel,
   type EmailLoginResult,
   type LoginResult,
   loginWithEmail,
   loginWithPasskey,
   requestEmailCode,
 } from "./account/login.js";
+export { buildLoginSignatureMessage, type EmailCodeArgs, type SessionKeyPair } from "./account/otp.js";
 export { addPasskey, type PasskeyAttestation, type PasskeyTransport, removePasskey } from "./account/passkeys.js";
 export { removePhone } from "./account/phone.js";
 export { waitForUserOperationReceipt, type WaitForUserOperationReceiptOptions } from "./account/receipt.js";

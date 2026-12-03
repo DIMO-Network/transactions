@@ -351,17 +351,19 @@ export type TurnkeyErrorCode =
   | "wallet_ambiguous"
   | "no_authenticator_id"
   | "sub_org_mismatch"
-  | "org_sub_org";
+  | "org_sub_org"
+  | "encryption_target_invalid";
 
 /**
  * Turnkey answered, but not with what the SDK needs (no signature, a key that does not
  * match, an ambiguous wallet, a sub-org that does not hold the wallet: `sub_org_mismatch`,
- * or a passkey that loginWithPasskey found is an org's, not a person's: `org_sub_org`).
+ * a passkey that loginWithPasskey found is an org's, not a person's: `org_sub_org`, or an
+ * email code's encryption target that Turnkey's enclave did not sign: `encryption_target_invalid`).
  */
 export class TurnkeyError extends AccountSdkError {
   declare readonly code: TurnkeyErrorCode;
-  constructor(code: TurnkeyErrorCode, message: string) {
-    super(code, message);
+  constructor(code: TurnkeyErrorCode, message: string, options?: { cause?: unknown }) {
+    super(code, message, options);
     this.name = "TurnkeyError";
   }
 }

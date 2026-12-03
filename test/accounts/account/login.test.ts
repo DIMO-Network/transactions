@@ -1,9 +1,26 @@
+import { p256 } from "@noble/curves/nist.js";
+import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
+import { ApiKeyStamper, SignatureFormat } from "@turnkey/api-key-stamper";
+import { getClientSignatureMessageForLogin } from "@turnkey/core";
 import type { TurnkeyClient } from "@turnkey/http";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 
-import { loginWithEmail, loginWithPasskey, requestEmailCode } from "../../../src/accounts/account/login.js";
+import {
+  type EmailLoginResult,
+  loginWithEmail,
+  loginWithPasskey,
+  requestEmailCode,
+} from "../../../src/accounts/account/login.js";
+import type { SessionKeyPair } from "../../../src/accounts/account/otp.js";
 import type { SdkConfig } from "../../../src/accounts/config.js";
-import { AccountsError, NetworkError, TurnkeyError } from "../../../src/accounts/errors.js";
+import { AccountsError, NetworkError, TurnkeyError, UsageError } from "../../../src/accounts/errors.js";
+import { fakeEnclave, jsonLeaves, tokenClaims, verificationToken } from "../fake-otp.js";
+
+// Turnkey's enclave signs encryption targets with a key tests can't use: check them against
+// the test enclave's key instead.
+vi.mock("@turnkey/crypto", async (importOriginal) =>
+  (await import("../fake-otp.js")).withTestEnclaveSigner(await importOriginal())
+);
 
 const base: SdkConfig = {
   accountsUrl: "https://accounts.test/",
@@ -173,77 +190,66 @@ describe("loginWithPasskey refuses an org's sub-organization (R7-F7)", () => {
   );
 });
 
-describe("email login", () => {
-  it("requests a code and logs in", async () => {
-    const f = vi
-      .fn()
-      .mockResolvedValueOnce(json({ codeId: "c1" }, 202))
-      .mockResolvedValueOnce(
-        json({
-          subOrganizationId: "sub",
-          walletAddress: wallet,
-          did: null,
-          credentialBundle: "cb",
-          emailVerified: true,
-          otherCredentials: false,
-        })
-      );
-    const cfg = withFetch(f);
-    expect(await requestEmailCode(cfg, { email: "a@b.c" })).toEqual({
+describe("requestEmailCode", () => {
+  const target = fakeEnclave().encryptionTarget;
+
+  it("POSTs { email } to /api/v2/email-codes and returns { codeId, encryptionTarget }", async () => {
+    const f = vi.fn(async () => json({ codeId: "c1", encryptionTarget: target }, 202));
+    expect(await requestEmailCode(withFetch(f), { email: "a@b.c" })).toEqual({
       codeId: "c1",
+      encryptionTarget: target,
     });
-    const r = await loginWithEmail(cfg, {
+    const [url, init] = f.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("https://accounts.test/api/v2/email-codes");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body as string)).toEqual({ email: "a@b.c" });
+  });
+
+  it("sends the channel when given", async () => {
+    const f = vi.fn(async () => json({ codeId: "c1", encryptionTarget: target }, 202));
+    await requestEmailCode(withFetch(f), { email: "a@b.c", channel: "sms" });
+    expect(JSON.parse((f.mock.calls[0] as unknown as [string, RequestInit])[1].body as string)).toEqual({
       email: "a@b.c",
-      codeId: "c1",
-      code: "123456",
-      sessionPublicKey: "pk",
-    });
-    expect(r.credentialBundle).toBe("cb");
-    expect(f.mock.calls[0]![0]).toBe("https://accounts.test/api/v2/email-codes");
-    expect(f.mock.calls[1]![0]).toBe("https://accounts.test/api/v2/login/email");
-    expect(JSON.parse(f.mock.calls[1]![1].body)).toEqual({
-      email: "a@b.c",
-      codeId: "c1",
-      code: "123456",
-      sessionPublicKey: "pk",
+      channel: "sms",
     });
   });
+
+  it("returns only codeId and encryptionTarget", async () => {
+    const f = vi.fn(async () => json({ codeId: "c1", encryptionTarget: target, extra: 1 }, 202));
+    expect(await requestEmailCode(withFetch(f), { email: "a@b.c" })).toEqual({
+      codeId: "c1",
+      encryptionTarget: target,
+    });
+  });
+
   it("throws AccountsError built from the error body", async () => {
-    const f = vi.fn(async () => json({ error: { code: "invalid_code", message: "wrong code" } }, 401));
-    const err = await requestEmailCode(withFetch(f), {
-      email: "a@b.c",
-    }).catch((e) => e);
+    const f = vi.fn(async () => json({ error: { code: "rate_limited", message: "slow down" } }, 429));
+    const err = await requestEmailCode(withFetch(f), { email: "a@b.c" }).catch((e) => e);
     expect(err).toBeInstanceOf(AccountsError);
-    expect(err).toMatchObject({ code: "invalid_code", status: 401 });
-    expect(err.message).toBe("invalid_code: wrong code");
+    expect(err).toMatchObject({ code: "rate_limited", status: 429 });
+    expect(err.message).toBe("rate_limited: slow down");
   });
+
   it("tolerates a non-JSON error body", async () => {
     const f = vi.fn(async () => new Response("oops", { status: 502 }));
-    const err = await requestEmailCode(withFetch(f), {
-      email: "a@b.c",
-    }).catch((e) => e);
+    const err = await requestEmailCode(withFetch(f), { email: "a@b.c" }).catch((e) => e);
     expect(err).toMatchObject({ code: "unknown_error", status: 502 });
   });
+
   it.each([
-    ["not JSON", () => new Response("<html>", { status: 200 })],
+    ["not JSON", () => new Response("<html>", { status: 202 })],
     ["the wrong shape", () => json({ id: 1 }, 202)],
+    ["without encryptionTarget (an older accounts)", () => json({ codeId: "c1" }, 202)],
+    ["with a non-string encryptionTarget", () => json({ codeId: "c1", encryptionTarget: {} }, 202)],
   ])("a 2xx that is %s is AccountsError invalid_response", async (_n, res) => {
     const err = await requestEmailCode(
       withFetch(async () => res()),
-      {
-        email: "a@b.c",
-      }
+      { email: "a@b.c" }
     ).catch((e) => e);
     expect(err).toBeInstanceOf(AccountsError);
     expect(err.code).toBe("invalid_response");
   });
-  it("guards the login body too", async () => {
-    const err = await loginWithEmail(
-      withFetch(async () => json({ subOrganizationId: "s", walletAddress: "nope", did: null })),
-      { email: "a", codeId: "c", code: "1", sessionPublicKey: "pk" }
-    ).catch((e) => e);
-    expect(err).toMatchObject({ code: "invalid_response" });
-  });
+
   it("wraps a fetch rejection in NetworkError", async () => {
     const boom = new TypeError("fetch failed");
     const err = await requestEmailCode(
@@ -258,28 +264,239 @@ describe("email login", () => {
   });
 });
 
-describe("email login answer carries emailVerified and otherCredentials (contract 2)", () => {
-  const body = (over: Record<string, unknown> = {}) => ({
-    subOrganizationId: "sub",
-    walletAddress: wallet,
-    did: "did:dimo:aaaaaaaaaaaaaaaaaaaaaaaa",
-    credentialBundle: "cb",
-    emailVerified: false,
-    otherCredentials: true,
-    ...over,
+const CODE = "493817";
+const loginAnswer = (over: Record<string, unknown> = {}) => ({
+  subOrganizationId: "sub",
+  walletAddress: wallet,
+  did: "did:dimo:aaaaaaaaaaaaaaaaaaaaaaaa",
+  session: "session.jwt.value",
+  emailVerified: true,
+  otherCredentials: false,
+  ...over,
+});
+
+type Sent = { url: string; body: Record<string, unknown> };
+
+/**
+ * accounts plus Turnkey's OTP enclave: /email-codes hands out the target, /email-codes/verify
+ * opens the sealed bundle and answers a token bound to the key sealed in it, /login/email
+ * answers `answer` (override any step with `over`).
+ */
+function world(
+  opts: {
+    answer?: Record<string, unknown>;
+    verify?: (body: Record<string, unknown>, token: string) => Response | undefined;
+    login?: (body: Record<string, unknown>) => Response | undefined;
+  } = {}
+) {
+  const enclave = fakeEnclave();
+  const sent: Sent[] = [];
+  const opened: { otp_code: string; public_key: string }[] = [];
+  const f = vi.fn(async (url: string, init: RequestInit) => {
+    const body = JSON.parse(init.body as string) as Record<string, unknown>;
+    sent.push({ url, body });
+    const path = url.replace("https://accounts.test", "");
+    if (path === "/api/v2/email-codes") return json({ codeId: "c1", encryptionTarget: enclave.encryptionTarget }, 202);
+    if (path === "/api/v2/email-codes/verify") {
+      const o = await enclave.open(body.encryptedOtpBundle as string);
+      opened.push(o);
+      if (o.otp_code !== CODE) return json({ error: { code: "invalid_code", message: "wrong code" } }, 401);
+      const token = verificationToken(tokenClaims(o.public_key));
+      return opts.verify?.(body, token) ?? json({ verificationToken: token });
+    }
+    if (path === "/api/v2/login/email") return opts.login?.(body) ?? json(opts.answer ?? loginAnswer());
+    throw new Error(`unexpected ${url}`);
   });
-  const login = (res: Record<string, unknown>) =>
-    loginWithEmail(
-      withFetch(async () => json(res)),
-      { email: "a@b.c", codeId: "c", code: "1", sessionPublicKey: "pk" }
+  return { cfg: withFetch(f), f, sent, opened, enclave };
+}
+
+const login = async (w: ReturnType<typeof world>, over: { code?: string; sessionKey?: SessionKeyPair } = {}) =>
+  loginWithEmail(w.cfg, {
+    email: "a@b.c",
+    codeId: "c1",
+    code: over.code ?? CODE,
+    encryptionTarget: w.enclave.encryptionTarget,
+    ...(over.sessionKey ? { sessionKey: over.sessionKey } : {}),
+  });
+
+const fixedKey = (): SessionKeyPair => {
+  const privateKey = "5a".repeat(32);
+  return { privateKey, publicKey: bytesToHex(p256.getPublicKey(hexToBytes(privateKey), true)) };
+};
+
+describe("loginWithEmail: the code is sealed on the device, and the login signed with the session key", () => {
+  it("seals the code and the session key to the enclave, and posts only the bundle to /email-codes/verify", async () => {
+    const w = world();
+    const r = await login(w);
+    expect(w.sent.map((s) => s.url)).toEqual([
+      "https://accounts.test/api/v2/email-codes/verify",
+      "https://accounts.test/api/v2/login/email",
+    ]);
+    const verify = w.sent[0]!.body;
+    expect(Object.keys(verify).sort()).toEqual(["codeId", "email", "encryptedOtpBundle"]);
+    expect(verify).toMatchObject({ email: "a@b.c", codeId: "c1" });
+    expect(w.opened).toEqual([{ otp_code: CODE, public_key: r.sessionKey.publicKey }]);
+  });
+
+  it("never sends the plain code: no request has a code field or a value equal to it", async () => {
+    const w = world();
+    await login(w);
+    for (const { url, body } of w.sent) {
+      const { keys, strings } = jsonLeaves(body);
+      expect(keys).not.toContain("code");
+      expect(strings).not.toContain(CODE);
+      expect(url).not.toContain(CODE);
+    }
+    for (const [, init] of w.f.mock.calls as unknown as [string, RequestInit][]) {
+      expect(new Headers(init.headers).get("authorization")).toBeNull();
+    }
+  });
+
+  it("posts the token, the session key and a client signature by the token's key to /login/email", async () => {
+    const w = world();
+    const r = await login(w);
+    const body = w.sent[1]!.body;
+    expect(Object.keys(body).sort()).toEqual([
+      "clientSignature",
+      "codeId",
+      "email",
+      "sessionPublicKey",
+      "verificationToken",
+    ]);
+    const token = body.verificationToken as string;
+    expect(body).toMatchObject({ email: "a@b.c", codeId: "c1", sessionPublicKey: r.sessionKey.publicKey });
+    const sig = body.clientSignature as Record<string, string>;
+    expect(Object.keys(sig).sort()).toEqual(["message", "publicKey", "scheme", "signature"]);
+    expect(sig.scheme).toBe("CLIENT_SIGNATURE_SCHEME_API_P256");
+    expect(sig.publicKey).toBe(r.sessionKey.publicKey); // the token's public_key
+    expect(sig.message).toBe(
+      getClientSignatureMessageForLogin({ verificationToken: token, sessionPublicKey: r.sessionKey.publicKey }).message
     );
+    expect(sig.signature).toMatch(/^[0-9a-f]{128}$/);
+    expect(
+      p256.verify(hexToBytes(sig.signature!), utf8ToBytes(sig.message!), hexToBytes(r.sessionKey.publicKey), {
+        lowS: false,
+      })
+    ).toBe(true);
+  });
+
+  it("returns accounts' answer with session, plus the session key it used (a fresh P-256 pair by default)", async () => {
+    const w = world();
+    const r = await login(w);
+    expect(r).toEqual({ ...loginAnswer(), sessionKey: r.sessionKey });
+    expect(r).not.toHaveProperty("credentialBundle");
+    expect(r.sessionKey.privateKey).toMatch(/^[0-9a-f]{64}$/);
+    expect(r.sessionKey.publicKey).toBe(bytesToHex(p256.getPublicKey(hexToBytes(r.sessionKey.privateKey), true)));
+    expectTypeOf(r.session).toEqualTypeOf<string>();
+    expectTypeOf(r).toMatchTypeOf<EmailLoginResult>();
+    const again = await login(world());
+    expect(again.sessionKey.privateKey).not.toBe(r.sessionKey.privateKey);
+  });
+
+  it("uses a given session key, and signs as ApiKeyStamper.sign(message, SignatureFormat.Raw) does", async () => {
+    const key = fixedKey();
+    const w = world();
+    const r = await login(w, { sessionKey: key });
+    expect(r.sessionKey).toEqual(key);
+    expect(w.opened[0]!.public_key).toBe(key.publicKey);
+    const sig = w.sent[1]!.body.clientSignature as Record<string, string>;
+    const stamper = new ApiKeyStamper({
+      apiPublicKey: key.publicKey,
+      apiPrivateKey: key.privateKey,
+      runtimeOverride: "purejs",
+    });
+    expect(sig.signature).toBe(await stamper.sign(sig.message!, SignatureFormat.Raw));
+  });
+
+  it("refuses a session key whose public key is another key's, before sending anything", async () => {
+    const w = world();
+    const err = await login(w, { sessionKey: { ...fixedKey(), publicKey: "02" + "11".repeat(32) } }).catch((e) => e);
+    expect(err).toBeInstanceOf(UsageError);
+    expect(err).toMatchObject({ code: "key_pair_invalid" });
+    expect(w.f).not.toHaveBeenCalled();
+  });
+
+  it("a wrong code is accounts' 401, and nothing is sent to /login/email", async () => {
+    const w = world();
+    const err = await login(w, { code: "000000" }).catch((e) => e);
+    expect(err).toBeInstanceOf(AccountsError);
+    expect(err).toMatchObject({ code: "invalid_code", status: 401 });
+    expect(w.sent.map((s) => s.url)).toEqual(["https://accounts.test/api/v2/email-codes/verify"]);
+  });
+
+  it("an encryption target not signed by Turnkey's enclave is TurnkeyError encryption_target_invalid, nothing sent", async () => {
+    const w = world();
+    const forged = fakeEnclave(hexToBytes("b2".repeat(32))).encryptionTarget;
+    for (const encryptionTarget of [forged, "not json", JSON.stringify({ data: "00" })]) {
+      const err = await loginWithEmail(w.cfg, { email: "a@b.c", codeId: "c1", code: CODE, encryptionTarget }).catch(
+        (e) => e
+      );
+      expect(err).toBeInstanceOf(TurnkeyError);
+      expect(err).toMatchObject({ code: "encryption_target_invalid" });
+      expect(err.message).not.toContain(CODE);
+    }
+    expect(w.f).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["no verificationToken", () => json({})],
+    ["a token that is not a JWT", () => json({ verificationToken: "nope" })],
+    ["a token without a public_key", () => json({ verificationToken: verificationToken({ id: "t" }) })],
+  ])("a verify answer with %s is AccountsError invalid_response, and no login is sent", async (_n, res) => {
+    const w = world({ verify: () => res() });
+    const err = await login(w).catch((e) => e);
+    expect(err).toBeInstanceOf(AccountsError);
+    expect(err).toMatchObject({ code: "invalid_response" });
+    expect(w.sent).toHaveLength(1);
+  });
+
+  it("a token bound to another key is AccountsError invalid_response: nothing is signed for it", async () => {
+    const other = bytesToHex(p256.getPublicKey(hexToBytes("33".repeat(32)), true));
+    const w = world({ verify: () => json({ verificationToken: verificationToken(tokenClaims(other)) }) });
+    const err = await login(w).catch((e) => e);
+    expect(err).toBeInstanceOf(AccountsError);
+    expect(err).toMatchObject({ code: "invalid_response" });
+    expect(w.sent).toHaveLength(1);
+  });
+
+  it("a token naming the session key in uncompressed form is the same key: the login goes ahead", async () => {
+    const key = fixedKey();
+    const uncompressed = bytesToHex(p256.getPublicKey(hexToBytes(key.privateKey), false));
+    const w = world({ verify: () => json({ verificationToken: verificationToken(tokenClaims(uncompressed)) }) });
+    await login(w, { sessionKey: key });
+    const body = w.sent[1]!.body;
+    expect(body.sessionPublicKey).toBe(key.publicKey);
+    expect((body.clientSignature as Record<string, string>).publicKey).toBe(uncompressed);
+  });
+
+  it("a login error is AccountsError from its body", async () => {
+    const w = world({ login: () => json({ error: { code: "unauthenticated", message: "no" } }, 401) });
+    await expect(login(w)).rejects.toMatchObject({ name: "AccountsError", code: "unauthenticated", status: 401 });
+  });
+
+  it("wraps a fetch rejection in NetworkError", async () => {
+    const boom = new TypeError("fetch failed");
+    const w = world();
+    const err = await loginWithEmail(
+      withFetch(async () => {
+        throw boom;
+      }),
+      { email: "a@b.c", codeId: "c1", code: CODE, encryptionTarget: w.enclave.encryptionTarget }
+    ).catch((e) => e);
+    expect(err).toBeInstanceOf(NetworkError);
+    expect(err.cause).toBe(boom);
+  });
+});
+
+describe("email login answer: session, emailVerified and otherCredentials (contracts 2 and 3)", () => {
+  const answer = (over: Record<string, unknown>) => login(world({ answer: loginAnswer(over) }));
 
   it("returns both booleans as accounts sent them", async () => {
-    const r = await login(body());
-    expect(r).toEqual(body());
+    const r = await answer({ emailVerified: false, otherCredentials: true });
+    expect(r).toMatchObject({ emailVerified: false, otherCredentials: true });
     expectTypeOf(r.emailVerified).toEqualTypeOf<boolean>();
     expectTypeOf(r.otherCredentials).toEqualTypeOf<boolean>();
-    expect(await login(body({ emailVerified: true, otherCredentials: false }))).toMatchObject({
+    expect(await answer({ emailVerified: true, otherCredentials: false })).toMatchObject({
       emailVerified: true,
       otherCredentials: false,
     });
@@ -290,8 +507,12 @@ describe("email login answer carries emailVerified and otherCredentials (contrac
     ["otherCredentials missing", { otherCredentials: undefined }],
     ["emailVerified not a boolean", { emailVerified: "true" }],
     ["otherCredentials not a boolean", { otherCredentials: 0 }],
+    ["session missing", { session: undefined }],
+    ["session not a string", { session: 1 }],
+    ["a credentialBundle instead of a session (an older accounts)", { session: undefined, credentialBundle: "cb" }],
+    ["a wallet that is not an address", { walletAddress: "nope" }],
   ])("%s is AccountsError invalid_response (never a reassuring default)", async (_n, over) => {
-    const err = await login(body(over)).catch((e: unknown) => e);
+    const err = await answer(over).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(AccountsError);
     expect(err).toMatchObject({ code: "invalid_response" });
   });

@@ -20,6 +20,7 @@ import {
   type Scope,
   type SdkConfig,
   type Session,
+  type SessionKeyPair,
   type Signer,
   signIn,
   turnkeyWalletDidKey,
@@ -186,18 +187,21 @@ const MIN_CODE_GAP_MS = 31_000;
  * Request an email code and read it from the mailbox. accounts sends at most one code per
  * email per 30 s, so this waits out the gap first and retries once if nothing arrives.
  */
-export async function requestCode(ctx: Ctx, email: string): Promise<{ codeId: string; code: string }> {
+export async function requestCode(
+  ctx: Ctx,
+  email: string
+): Promise<{ codeId: string; code: string; encryptionTarget: string }> {
   for (let attempt = 1; ; attempt++) {
     const gap = Date.now() - (ctx.lastCodeAt.get(email) ?? 0);
     if (gap < MIN_CODE_GAP_MS) await sleep(MIN_CODE_GAP_MS - gap);
     const before = await peekCode(ctx, email);
-    const { codeId } = await requestEmailCode(ctx.cfg, { email });
+    const { codeId, encryptionTarget } = await requestEmailCode(ctx.cfg, { email });
     ctx.lastCodeAt.set(email, Date.now());
     const deadline = Date.now() + 40_000;
     while (Date.now() < deadline) {
       await sleep(1000);
       const now = await peekCode(ctx, email);
-      if (now !== null && now !== before) return { codeId, code: now };
+      if (now !== null && now !== before) return { codeId, code: now, encryptionTarget };
     }
     if (attempt >= 2) {
       throw new Failure(`no new email code for ${email} arrived in the mailbox`);
@@ -217,6 +221,17 @@ export function userTurnkey(ctx: Ctx, bundle: string, sessionKey: SessionKey): T
   return new TurnkeyClient(
     { baseUrl: ctx.env.TURNKEY_BASE_URL },
     new ApiKeyStamper({ apiPublicKey: pub, apiPrivateKey: priv })
+  );
+}
+
+/**
+ * A Turnkey client stamping as the end user with an OTP session key (loginWithEmail's or a
+ * code signup's `sessionKey`, an expiring API key of the user once the session exists).
+ */
+export function sessionTurnkey(ctx: Ctx, sessionKey: SessionKeyPair): TurnkeyClient {
+  return new TurnkeyClient(
+    { baseUrl: ctx.env.TURNKEY_BASE_URL },
+    new ApiKeyStamper({ apiPublicKey: sessionKey.publicKey, apiPrivateKey: sessionKey.privateKey })
   );
 }
 
@@ -357,16 +372,9 @@ export async function login(
   scenario: string,
   email: string
 ): Promise<Omit<User, "did"> & { did: string | null }> {
-  const { codeId, code } = await requestCode(ctx, email);
-  const sessionKey = newSessionKey();
-  const res = await loginWithEmail(ctx.cfg, {
-    email,
-    codeId,
-    code,
-    sessionPublicKey: sessionKey.publicKeyUncompressed,
-  });
-  check(res.credentialBundle, `${scenario}: login returned no credentialBundle`);
-  const turnkey = userTurnkey(ctx, res.credentialBundle, sessionKey);
+  const res = await loginWithEmail(ctx.cfg, { email, ...(await requestCode(ctx, email)) });
+  check(res.session, `${scenario}: login returned no session`);
+  const turnkey = sessionTurnkey(ctx, res.sessionKey);
   return {
     email,
     did: res.did,
