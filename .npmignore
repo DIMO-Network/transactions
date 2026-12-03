@@ -31,3 +31,5 @@ coverage/**
 /dist/
 build/
 temp/
+# npm pack output: an earlier tarball in the repo root must not ship inside the next one
+*.tgz
