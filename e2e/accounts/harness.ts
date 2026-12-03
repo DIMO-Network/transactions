@@ -1,7 +1,5 @@
 /** Shared plumbing for the scenarios: context, assertions, mailbox, Turnkey, sessions, cleanup. */
-import { bytesToHex } from "@noble/hashes/utils.js";
 import { ApiKeyStamper } from "@turnkey/api-key-stamper";
-import { decryptCredentialBundle, generateP256KeyPair, getPublicKey } from "@turnkey/crypto";
 import { TurnkeyClient } from "@turnkey/http";
 import { randomBytes } from "node:crypto";
 
@@ -211,19 +209,6 @@ export async function requestCode(
 
 // --- Turnkey ---------------------------------------------------------------
 
-export type SessionKey = ReturnType<typeof generateP256KeyPair>;
-export const newSessionKey = (): SessionKey => generateP256KeyPair();
-
-/** A Turnkey client stamping as the end user, from the credential bundle of a signup or login. */
-export function userTurnkey(ctx: Ctx, bundle: string, sessionKey: SessionKey): TurnkeyClient {
-  const priv = decryptCredentialBundle(bundle, sessionKey.privateKey);
-  const pub = bytesToHex(getPublicKey(priv, true));
-  return new TurnkeyClient(
-    { baseUrl: ctx.env.TURNKEY_BASE_URL },
-    new ApiKeyStamper({ apiPublicKey: pub, apiPrivateKey: priv })
-  );
-}
-
 /**
  * A Turnkey client stamping as the end user with an OTP session key (loginWithEmail's or a
  * code signup's `sessionKey`, an expiring API key of the user once the session exists).
@@ -341,20 +326,18 @@ export async function signup(
   } = {}
 ): Promise<User> {
   const email = newEmail(ctx, scenario);
-  const { codeId, code } = await requestCode(ctx, email);
+  const proof = await requestCode(ctx, email);
   const device = opts.device === false ? undefined : await WebCryptoP256Signer.generate();
-  const sessionKey = newSessionKey();
-  const { account, credentialBundle } = await createAccount(ctx.cfg, {
+  const { account, session, sessionKey } = await createAccount(ctx.cfg, {
     email,
-    proof: { codeId, code },
-    sessionPublicKey: sessionKey.publicKeyUncompressed,
+    proof,
     ...(device ? { signingKey: device } : {}),
     ...(opts.smartAccount ? { smartAccount: opts.smartAccount } : {}),
   });
   track(ctx, scenario, email);
-  check(credentialBundle, "signup with a code and a session key returned no credentialBundle");
+  check(session && sessionKey, "signup with a code returned no session");
   const walletAddress = account.walletAddress as `0x${string}`;
-  const turnkey = userTurnkey(ctx, credentialBundle, sessionKey);
+  const turnkey = sessionTurnkey(ctx, sessionKey);
   return {
     email,
     did: account.did,

@@ -7,7 +7,6 @@ import {
   errorCode,
   Failure,
   newEmail,
-  newSessionKey,
   postJson,
   requestCode,
   type Scenario,
@@ -40,11 +39,9 @@ export const e08: Scenario = {
     eq(noProof.status, 401, "POST /accounts without a code: status");
     eq(errorCode(noProof.body), "proof_required", "POST /accounts without a code: error code");
 
-    const { codeId, code } = await requestCode(ctx, email);
     const { account } = await createAccount(ctx.cfg, {
       email,
-      proof: { codeId, code },
-      sessionPublicKey: newSessionKey().publicKeyUncompressed,
+      proof: await requestCode(ctx, email),
     }).catch((e: unknown) => {
       if (e instanceof AccountsError) throw new Failure(`claim with a code failed: ${e.message}`);
       throw e;

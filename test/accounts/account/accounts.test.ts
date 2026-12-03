@@ -1,3 +1,7 @@
+import { p256 } from "@noble/curves/nist.js";
+import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
+import { ApiKeyStamper, SignatureFormat } from "@turnkey/api-key-stamper";
+import { getClientSignatureMessageForLogin } from "@turnkey/core";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -11,9 +15,16 @@ import {
 import { generateDpopKey } from "../../../src/accounts/auth/dpop.js";
 import type { Session } from "../../../src/accounts/auth/signin.js";
 import { SIGNUP_POP_MESSAGE, verifyOpSignature } from "../../../src/accounts/core/index.js";
-import { AccountsError, LinkRequiredError } from "../../../src/accounts/errors.js";
+import { AccountsError, LinkRequiredError, TurnkeyError } from "../../../src/accounts/errors.js";
 import { WebCryptoP256Signer } from "../../../src/accounts/signers/webcrypto.js";
+import { fakeEnclave, jsonLeaves, tokenClaims, verificationToken } from "../fake-otp.js";
 import { cfgFor, json, router } from "./../helpers.js";
+
+// Turnkey's enclave signs encryption targets with a key tests can't use: check them against
+// the test enclave's key instead.
+vi.mock("@turnkey/crypto", async (importOriginal) =>
+  (await import("../fake-otp.js")).withTestEnclaveSigner(await importOriginal())
+);
 
 const ACCOUNTS = "https://accounts.test";
 const VIEW: AccountView = {
@@ -56,18 +67,35 @@ async function session(scopes: string[]): Promise<Session> {
 }
 
 describe("createAccount", () => {
-  // accounts src/models/v2/validations.ts:14-48 (CreateAccountSchema) and
-  // src/models/v2/accounts.d.ts:3-18 (CreateAccountRequest). Top-level keys:
-  const REQUEST_KEYS = ["email", "proof", "sessionPublicKey", "passkey", "signingKey", "smartAccount"];
-  // signingKey: validations.ts:34-36 -> { didKey, proof }
-  // passkey: validations.ts:23-33 -> { challenge, attestation: { credentialId,
-  //   clientDataJson, attestationObject, transports } }
-  // smartAccount: validations.ts:37-47 -> { chain, coSigner? }
-  // proof: validations.ts:16-21 -> { codeId, code } | { idToken }
+  // accounts src/models/v2/validations.ts (CreateAccountSchema) and src/models/v2/accounts.d.ts
+  // (CreateAccountRequest), after the OTP v3 spec's contract 4. Top-level keys:
+  const REQUEST_KEYS = [
+    "email",
+    "proof",
+    "sessionPublicKey",
+    "clientSignature",
+    "passkey",
+    "signingKey",
+    "smartAccount",
+  ];
+  // signingKey -> { didKey, proof }
+  // passkey -> { challenge, attestation: { credentialId, clientDataJson, attestationObject, transports } }
+  // smartAccount -> { chain, coSigner? }
+  // proof -> { codeId, verificationToken } | { idToken }
+  // clientSignature -> { publicKey, scheme, message, signature }
 
   it("POSTs the exact schema shape to /api/v2/accounts without auth", async () => {
     const key = await WebCryptoP256Signer.generate();
-    const { cfg, sent } = setup(async () => json({ account: VIEW, credentialBundle: "bundle" }, 201));
+    const enclave = fakeEnclave();
+    const { cfg, sent } = setup(async (url, init) =>
+      url.endsWith("/email-codes/verify")
+        ? json({
+            verificationToken: verificationToken(
+              tokenClaims((await enclave.open(JSON.parse(init.body as string).encryptedOtpBundle)).public_key)
+            ),
+          })
+        : json({ account: VIEW, session: "sess" }, 201)
+    );
     const passkey = {
       challenge: "ch",
       attestation: {
@@ -79,14 +107,15 @@ describe("createAccount", () => {
     };
     const r = await createAccount(cfg, {
       email: "  A@B.C ",
-      proof: { codeId: "id", code: "123456" },
-      sessionPublicKey: "spk",
+      proof: { codeId: "id", code: "123456", encryptionTarget: enclave.encryptionTarget },
       passkey,
       signingKey: key,
       smartAccount: { chain: "POLYGON", coSigner: "0x" + "cd".repeat(20) },
     });
-    expect(r).toEqual({ account: VIEW, credentialBundle: "bundle" });
-    const [req] = sent();
+    expect(r).toEqual({ account: VIEW, session: "sess", sessionKey: r.sessionKey });
+    const [verify, req] = sent();
+    expect(verify!.url).toBe(`${ACCOUNTS}/api/v2/email-codes/verify`);
+    expect(verify!.body).toEqual({ email: "  A@B.C ", codeId: "id", encryptedOtpBundle: expect.any(String) });
     expect(req!.url).toBe(`${ACCOUNTS}/api/v2/accounts`);
     expect(req!.method).toBe("POST");
     expect(req!.headers.get("authorization")).toBeNull();
@@ -94,8 +123,10 @@ describe("createAccount", () => {
     expect(req!.headers.get("content-type")).toBe("application/json");
     expect(Object.keys(req!.body).sort()).toEqual([...REQUEST_KEYS].sort());
     expect(req!.body.email).toBe("  A@B.C "); // the server normalizes; the proof signs the normalized form
-    expect(req!.body.proof).toEqual({ codeId: "id", code: "123456" });
-    expect(req!.body.sessionPublicKey).toBe("spk");
+    expect(Object.keys(req!.body.proof).sort()).toEqual(["codeId", "verificationToken"]);
+    expect(req!.body.proof.codeId).toBe("id");
+    expect(req!.body.sessionPublicKey).toBe(r.sessionKey!.publicKey);
+    expect(Object.keys(req!.body.clientSignature).sort()).toEqual(["message", "publicKey", "scheme", "signature"]);
     expect(req!.body.passkey).toEqual(passkey);
     expect(Object.keys(req!.body.signingKey).sort()).toEqual(["didKey", "proof"].sort());
     expect(req!.body.signingKey.didKey).toBe(key.didKey);
@@ -208,6 +239,157 @@ describe("createAccount", () => {
       name: "AccountsError",
       code: "invalid_response",
     });
+  });
+});
+
+describe("createAccount with an email code: sealed on the device, then a token and a client signature", () => {
+  const CODE = "620481";
+  type Opts = { answer?: Record<string, unknown>; verify?: (token: string) => Response | undefined };
+  function codeWorld(opts: Opts = {}) {
+    const enclave = fakeEnclave();
+    const opened: { otp_code: string; public_key: string }[] = [];
+    const w = setup(async (url, init) => {
+      if (url.endsWith("/email-codes/verify")) {
+        const o = await enclave.open(JSON.parse(init.body as string).encryptedOtpBundle);
+        opened.push(o);
+        if (o.otp_code !== CODE) return json(errBody("invalid_code", "wrong code"), 401);
+        const token = verificationToken(tokenClaims(o.public_key));
+        return opts.verify?.(token) ?? json({ verificationToken: token });
+      }
+      return json(opts.answer ?? { account: VIEW, session: "sess" }, 201);
+    });
+    const proof = (code = CODE) => ({ codeId: "id", code, encryptionTarget: enclave.encryptionTarget });
+    return { ...w, enclave, opened, proof };
+  }
+  const fixedKey = () => {
+    const privateKey = "6b".repeat(32);
+    return { privateKey, publicKey: bytesToHex(p256.getPublicKey(hexToBytes(privateKey), true)) };
+  };
+
+  it("verifies the sealed code first, then sends the token, the session key and the signature", async () => {
+    const w = codeWorld();
+    const r = await createAccount(w.cfg, { email: "a@b.c", proof: w.proof() });
+    expect(w.sent().map((x) => x.url)).toEqual([
+      `${ACCOUNTS}/api/v2/email-codes/verify`,
+      `${ACCOUNTS}/api/v2/accounts`,
+    ]);
+    expect(w.opened).toEqual([{ otp_code: CODE, public_key: r.sessionKey!.publicKey }]);
+    const body = w.sent()[1]!.body;
+    const token = body.proof.verificationToken as string;
+    expect(body).toEqual({
+      email: "a@b.c",
+      proof: { codeId: "id", verificationToken: token },
+      sessionPublicKey: r.sessionKey!.publicKey,
+      clientSignature: {
+        publicKey: r.sessionKey!.publicKey,
+        scheme: "CLIENT_SIGNATURE_SCHEME_API_P256",
+        message: getClientSignatureMessageForLogin({
+          verificationToken: token,
+          sessionPublicKey: r.sessionKey!.publicKey,
+        }).message,
+        signature: expect.stringMatching(/^[0-9a-f]{128}$/),
+      },
+    });
+    const sig = body.clientSignature;
+    expect(
+      p256.verify(hexToBytes(sig.signature), utf8ToBytes(sig.message), hexToBytes(r.sessionKey!.publicKey), {
+        lowS: false,
+      })
+    ).toBe(true);
+    expect(r).toEqual({ account: VIEW, session: "sess", sessionKey: r.sessionKey });
+    expect(r).not.toHaveProperty("credentialBundle");
+  });
+
+  it("never sends the plain code", async () => {
+    const w = codeWorld();
+    await createAccount(w.cfg, { email: "a@b.c", proof: w.proof() });
+    for (const { url, body } of w.sent()) {
+      const { keys, strings } = jsonLeaves(body);
+      expect(keys).not.toContain("code");
+      expect(strings).not.toContain(CODE);
+      expect(url).not.toContain(CODE);
+    }
+  });
+
+  it("uses a given session key and signs as ApiKeyStamper.sign(message, SignatureFormat.Raw) does", async () => {
+    const key = fixedKey();
+    const w = codeWorld();
+    const r = await createAccount(w.cfg, { email: "a@b.c", proof: w.proof(), sessionKey: key });
+    expect(r.sessionKey).toEqual(key);
+    expect(w.opened[0]!.public_key).toBe(key.publicKey);
+    const sig = w.sent()[1]!.body.clientSignature;
+    const stamper = new ApiKeyStamper({
+      apiPublicKey: key.publicKey,
+      apiPrivateKey: key.privateKey,
+      runtimeOverride: "purejs",
+    });
+    expect(sig.signature).toBe(await stamper.sign(sig.message, SignatureFormat.Raw));
+  });
+
+  it("a wrong code is accounts' 401 from /email-codes/verify, and no account is created", async () => {
+    const w = codeWorld();
+    await expect(createAccount(w.cfg, { email: "a@b.c", proof: w.proof("111111") })).rejects.toMatchObject({
+      name: "AccountsError",
+      code: "invalid_code",
+      status: 401,
+    });
+    expect(w.sent()).toHaveLength(1);
+  });
+
+  it("a Signer that fails proof of possession stops it before the code is verified", async () => {
+    const real = await WebCryptoP256Signer.generate();
+    const other = await WebCryptoP256Signer.generate();
+    const liar = { didKey: real.didKey, sign: (p: Uint8Array) => other.sign(p) };
+    const w = codeWorld();
+    await expect(createAccount(w.cfg, { email: "a@b.c", proof: w.proof(), signingKey: liar })).rejects.toMatchObject({
+      name: "PolicyError",
+      code: "proof_invalid",
+    });
+    expect(w.fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("an encryption target Turnkey's enclave didn't sign is TurnkeyError encryption_target_invalid, nothing sent", async () => {
+    const w = codeWorld();
+    const forged = fakeEnclave(hexToBytes("c3".repeat(32))).encryptionTarget;
+    const err = await createAccount(w.cfg, {
+      email: "a@b.c",
+      proof: { codeId: "id", code: CODE, encryptionTarget: forged },
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(TurnkeyError);
+    expect(err).toMatchObject({ code: "encryption_target_invalid" });
+    expect(w.fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("a token bound to another key is AccountsError invalid_response, and no account is created", async () => {
+    const other = bytesToHex(p256.getPublicKey(hexToBytes("44".repeat(32)), true));
+    const w = codeWorld({ verify: () => json({ verificationToken: verificationToken(tokenClaims(other)) }) });
+    await expect(createAccount(w.cfg, { email: "a@b.c", proof: w.proof() })).rejects.toMatchObject({
+      name: "AccountsError",
+      code: "invalid_response",
+    });
+    expect(w.sent()).toHaveLength(1);
+  });
+
+  it("an answer without a session is the account alone (an idempotent repeat may not make one)", async () => {
+    const w = codeWorld({ answer: { account: VIEW } });
+    expect(await createAccount(w.cfg, { email: "a@b.c", proof: w.proof() })).toEqual({ account: VIEW });
+  });
+
+  it("an id token proof sends no session key or signature, and verifies nothing", async () => {
+    const w = codeWorld();
+    const r = await createAccount(w.cfg, { email: "a@b.c", proof: { idToken: "jwt" }, sessionKey: fixedKey() });
+    expect(w.sent().map((x) => x.url)).toEqual([`${ACCOUNTS}/api/v2/accounts`]);
+    expect(w.sent()[0]!.body).toEqual({ email: "a@b.c", proof: { idToken: "jwt" } });
+    expect(r).toEqual({ account: VIEW, session: "sess" });
+  });
+
+  it("the types: a code proof needs its encryptionTarget, and sessionPublicKey is gone", () => {
+    const ok: CreateAccountInput = { email: "a", proof: { codeId: "c", code: "1", encryptionTarget: "t" } };
+    // @ts-expect-error the code is sealed to the target: { codeId, code } alone is not a proof
+    const noTarget: CreateAccountInput = { email: "a", proof: { codeId: "c", code: "1" } };
+    // @ts-expect-error the session key is a key pair now (sessionKey), not a public key
+    const oldKey: CreateAccountInput = { email: "a", sessionPublicKey: "pk" };
+    expect([ok, noTarget, oldKey]).toHaveLength(3);
   });
 });
 

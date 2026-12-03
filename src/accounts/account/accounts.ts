@@ -5,6 +5,7 @@ import { normalizeUrl, type SdkConfig, send, unboundFetch } from "../config.js";
 import { decodeDidKey, SIGNUP_POP_MESSAGE, verifyOpSignature } from "../core/index.js";
 import { AccountsError, LinkRequiredError, PolicyError, UsageError } from "../errors.js";
 import type { Signer } from "../signers/types.js";
+import { proveEmailCode, type SessionKeyPair } from "./otp.js";
 import type { PasskeyAttestation, PasskeyTransport } from "./passkeys.js";
 import { accountsJson, isObject } from "./response.js";
 
@@ -33,9 +34,18 @@ export type CreateAccountPasskeyAttestation = Omit<PasskeyAttestation, "transpor
 
 export interface CreateAccountInput {
   email: string;
-  /** An email code (from requestEmailCode) or a Google/Apple id token. */
-  proof?: { codeId: string; code: string } | { idToken: string };
-  sessionPublicKey?: string;
+  /**
+   * An email code (requestEmailCode's `codeId` and `encryptionTarget`, and the code the person
+   * typed) or a Google/Apple id token. The code is sealed on the device and traded at
+   * POST /api/v2/email-codes/verify for a verification token, as loginWithEmail does; only the
+   * token and a client signature reach POST /api/v2/accounts.
+   */
+  proof?: { codeId: string; code: string; encryptionTarget: string } | { idToken: string };
+  /**
+   * A code proof only: the key pair the code is sealed with and the account's first Turnkey
+   * session will be. Defaults to a fresh P-256 pair. Ignored with an id token.
+   */
+  sessionKey?: SessionKeyPair;
   passkey?: {
     challenge: string;
     attestation: CreateAccountPasskeyAttestation;
@@ -50,8 +60,13 @@ export interface CreateAccountInput {
 
 export interface CreateAccountResult {
   account: AccountView;
-  /** Only for a code proof with a sessionPublicKey. */
-  credentialBundle?: string;
+  /**
+   * A code proof only, when accounts made the first session: OTP_LOGIN_V2's session JWT.
+   * `sessionKey` is then an expiring API key of the account's Turnkey user (see EmailLoginResult).
+   */
+  session?: string;
+  /** The key pair `session` is for. Present exactly when `session` is. */
+  sessionKey?: SessionKeyPair;
 }
 
 const accountsBase = (cfg: SdkConfig): string => `${normalizeUrl(cfg.accountsUrl)}/api/v2`;
@@ -65,19 +80,42 @@ export const isAccountView = (v: unknown): boolean =>
  * `{ didKey, proof }`: the proof is the Signer's signature over
  * utf8(SIGNUP_POP_MESSAGE(email.trim().toLowerCase(), didKey)), checked locally with
  * verifyOpSignature before anything is sent (PolicyError `proof_invalid`, nothing sent).
+ * With a code proof the SDK then seals the code with the session key, trades it at
+ * POST /api/v2/email-codes/verify for a verification token (a wrong code is that route's 401,
+ * and no account is made), and sends `proof: { codeId, verificationToken }`,
+ * `sessionPublicKey` and a `clientSignature` over buildLoginSignatureMessage, from which
+ * accounts makes the first session (`session`, for `sessionKey`). The code itself is never
+ * sent. A repeat call verifies the code again, which fails once the code has been used: if
+ * the answer to POST /accounts is lost, request a new code before calling again.
  * 409 is AccountsError `conflict` (a signup in progress or with different parameters), or
  * LinkRequiredError `link_required` (an existing v1 account for this email that signup
  * can't take over: log in with its v1 passkey and claimDid instead); other failures are
  * AccountsError with the server's code.
  */
 export async function createAccount(cfg: SdkConfig, input: CreateAccountInput): Promise<CreateAccountResult> {
-  const { signingKey, ...rest } = input;
+  const { signingKey, sessionKey: givenSessionKey, proof, ...rest } = input;
   const body: Record<string, unknown> = { ...rest };
   if (signingKey) {
     const message = new TextEncoder().encode(SIGNUP_POP_MESSAGE(input.email.trim().toLowerCase(), signingKey.didKey));
     // Signs, then verifies the signature against the key: a bad Signer throws.
     const proof = await signProof(signingKey, message);
     body.signingKey = { didKey: signingKey.didKey, proof };
+  }
+  let sessionKey: SessionKeyPair | undefined;
+  if (proof && "code" in proof) {
+    const p = await proveEmailCode(cfg, {
+      email: input.email,
+      codeId: proof.codeId,
+      code: proof.code,
+      encryptionTarget: proof.encryptionTarget,
+      ...(givenSessionKey ? { sessionKey: givenSessionKey } : {}),
+    });
+    sessionKey = p.sessionKey;
+    body.proof = { codeId: proof.codeId, verificationToken: p.verificationToken };
+    body.sessionPublicKey = p.sessionKey.publicKey;
+    body.clientSignature = p.clientSignature;
+  } else if (proof) {
+    body.proof = proof;
   }
   const res = await send(unboundFetch(cfg), "accounts", `${accountsBase(cfg)}/accounts`, {
     method: "POST",
@@ -93,11 +131,11 @@ export async function createAccount(cfg: SdkConfig, input: CreateAccountInput): 
   }
   const out = await accountsJson<{
     account: AccountView;
-    credentialBundle?: unknown;
+    session?: unknown;
   }>(res, (b) => isAccountView(b.account));
   return {
     account: out.account,
-    ...(typeof out.credentialBundle === "string" ? { credentialBundle: out.credentialBundle } : {}),
+    ...(typeof out.session === "string" ? { session: out.session, ...(sessionKey ? { sessionKey } : {}) } : {}),
   };
 }
 
