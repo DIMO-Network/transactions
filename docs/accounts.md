@@ -62,10 +62,11 @@ import { createAccount, getMe, recordSignIn, lookupByWallet, claimDid } from "@d
 // "DIMO accounts v2 signup\nemail: <trimmed, lowercased>\nkey: <didKey>", verifies it
 // locally, and sends { didKey, proof }. 409 is AccountsError code "conflict", or
 // LinkRequiredError ("link_required") for an existing v1 account: see below.
-const { account, credentialBundle } = await createAccount(cfg, {
+// A code proof is sealed and verified as loginWithEmail does (see Email codes); accounts
+// gets { codeId, verificationToken } and a client signature, and makes the first session.
+const { account, session, sessionKey } = await createAccount(cfg, {
   email,
-  proof: { codeId, code }, // or { idToken }
-  sessionPublicKey,
+  proof: { codeId, code, encryptionTarget }, // or { idToken }
   signingKey: device,
   smartAccount: { chain: "POLYGON" },
 });
@@ -80,9 +81,35 @@ await recordSignIn(cfg, { session, deviceKey: device.didKey });
 const did = await lookupByWallet(cfg, { address: walletAddress });
 ```
 
+With a code proof, `createAccount` verifies the code before it posts the signup, so a wrong code is `/email-codes/verify`'s 401 and no account is made. `session` and `sessionKey` come back when accounts made the first session (`sessionKey` defaults to a fresh pair; pass your own as `sessionKey`). A repeat call verifies the code again, which fails once the code has been used: if the signup's answer is lost, request a new code. `sessionKey` is ignored with an id token.
+
 `createAccount` answering 409 `link_required` throws `LinkRequiredError` (an `AccountsError`): the email belongs to an existing v1 account that signup can't take over, because its email was never proven or its user is already a root of the sub-org. Don't retry signup. Log in with the account's v1 passkey (`loginWithPasskey`, then a Turnkey signer for its wallet) and call `claimDid`, which creates the DID and links it with `PUT /api/v2/me/did`.
 
-`loginWithEmail` answers an `EmailLoginResult`: the `LoginResult` fields plus `emailVerified` (the account's email was proven) and `otherCredentials` (its sub-org holds a passkey or API key this login did not create). Open signup lets anyone make an account for an email address with their own passkey and signing key, so `emailVerified: false` with `otherCredentials: true` means someone else may already control the wallet and the DID: warn the user, or stop, before they link vehicles or receive funds. An answer without both booleans is `AccountsError` `invalid_response`.
+### Email codes (Turnkey's OTP flow, sealed on the device)
+
+```ts
+import { requestEmailCode, loginWithEmail } from "@dimo-network/transactions/accounts";
+import { ApiKeyStamper } from "@turnkey/api-key-stamper";
+
+// accounts answers the same way whether or not it sent anything. channel defaults to "email".
+const { codeId, encryptionTarget } = await requestEmailCode(cfg, { email, channel: "sms" });
+
+// The person types the code. sessionKey defaults to a fresh P-256 pair.
+const login = await loginWithEmail(cfg, { email, codeId, code, encryptionTarget });
+login.session; // OTP_LOGIN_V2's session JWT (expiry and ids)
+const stamper = new ApiKeyStamper({
+  apiPublicKey: login.sessionKey.publicKey,
+  apiPrivateKey: login.sessionKey.privateKey,
+});
+```
+
+The code never leaves the device as it is. `loginWithEmail` seals it, with the session public key, to Turnkey's enclave (`@turnkey/crypto`'s `encryptOtpCodeToBundle`, which first checks the enclave's signature on `encryptionTarget`), trades the sealed bundle at `POST /api/v2/email-codes/verify` for a verification token bound to the session key, signs `buildLoginSignatureMessage(verificationToken, sessionPublicKey)` with that key (P-256, SHA-256, raw `r||s` hex: what `ApiKeyStamper.sign(message, SignatureFormat.Raw)` gives), and sends the token and the signature to `POST /api/v2/login/email`. Turnkey's `OTP_LOGIN_V2` then makes the session key an expiring API key of the account's user, so stamp Turnkey requests with it, and keep its private key on the device. Whoever relays the bundle and the token can't use them without that key. `@turnkey/crypto` loads on the first seal (a dynamic import), so an app's bundler can keep it off screens that never take a code.
+
+Errors before anything is sent: `UsageError` `key_pair_invalid` (a `sessionKey` whose `publicKey` isn't the compressed public key of its `privateKey`), `TurnkeyError` `encryption_target_invalid` (a target Turnkey's enclave didn't sign: request a new code). A wrong, used or expired code is accounts' 401 from `/email-codes/verify`, and `/login/email` is never called. A token bound to another key is `AccountsError` `invalid_response`, and nothing is signed for it.
+
+`buildLoginSignatureMessage` is the SDK's copy of `@turnkey/core`'s `getClientSignatureMessageForLogin(...).message` (a test pins the two together; the SDK doesn't depend on core). It decodes the token payload as proper base64url; core 2.12.0 uses `atob`, which throws on a payload with `-` or `_`.
+
+`loginWithEmail` answers an `EmailLoginResult`: the `LoginResult` fields, `session`, the `sessionKey` it used, `emailVerified` (the account's email was proven) and `otherCredentials` (its sub-org holds a passkey or API key this login did not create). Open signup lets anyone make an account for an email address with their own passkey and signing key, so `emailVerified: false` with `otherCredentials: true` means someone else may already control the wallet and the DID: warn the user, or stop, before they link vehicles or receive funds. An answer without `session` and both booleans is `AccountsError` `invalid_response`.
 
 `loginWithPasskey` refuses a passkey that belongs to an org's Turnkey sub-org with `TurnkeyError` `org_sub_org`, right after whoami and before any other read. accounts names every org sub-org `DIMO org <uuid>` and a person's `DIMO <email>`; the SDK checks whoami's `organizationName` for the `DIMO org ` prefix. The org's `org-root` wallet sits at the person wallet path, so without the check an org passkey picked at login (the browser can offer both) would look like an account without a DID, and `claimDid` would make a person DID rooted in the org's key. Ask the user for their own passkey. The check guards against picking the wrong passkey; it is not a security boundary. It trusts a naming convention and the `organizationName` Turnkey returns, and a whoami without that name logs in as before.
 
@@ -188,7 +215,9 @@ The token is bound to the DPoP key's thumbprint (`cnf.jkt`), so a restored token
 
 ## Before publishing
 
-Publish this SDK only after the accounts service whose `POST /api/v2/login/email` answers `emailVerified` and `otherCredentials` is deployed to every environment the release targets, dev included. `loginWithEmail` refuses an answer without both booleans (`AccountsError` `invalid_response`), so against an older accounts every email login fails. The same release also relies on that accounts for a wallet-only `PUT /api/v2/me/did` (`claimDid` adds `#signing` only after the link) for signup's 409 `link_required`, and for `PUT /api/v2/me/did`'s 409 `remove_phone_first`.
+0.7.0 changes the email-code contract (breaking): `requestEmailCode` needs `encryptionTarget` in the answer, `loginWithEmail` and a code signup call `POST /api/v2/email-codes/verify`, and both read `session` instead of `credentialBundle`. Publish it only after the accounts service with those routes (Turnkey's `INIT_OTP_V3`, `VERIFY_OTP_V2` and `OTP_LOGIN_V2`) is deployed to every environment the release targets, dev included. Against an older accounts every code login and code signup fails: `requestEmailCode` with `AccountsError` `invalid_response` (no `encryptionTarget`), and `/email-codes/verify` doesn't exist there.
+
+Earlier: publish this SDK only after the accounts service whose `POST /api/v2/login/email` answers `emailVerified` and `otherCredentials` is deployed to every environment the release targets, dev included. `loginWithEmail` refuses an answer without both booleans (`AccountsError` `invalid_response`), so against an older accounts every email login fails. The same release also relies on that accounts for a wallet-only `PUT /api/v2/me/did` (`claimDid` adds `#signing` only after the link) for signup's 409 `link_required`, and for `PUT /api/v2/me/did`'s 409 `remove_phone_first`.
 
 ## Scripts
 
