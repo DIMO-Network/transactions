@@ -12,6 +12,7 @@ import {
   requestEmailCode,
 } from "../../../src/accounts/account/login.js";
 import type { SessionKeyPair } from "../../../src/accounts/account/otp.js";
+import { signUpWithEmail } from "../../../src/accounts/account/session-account.js";
 import type { SdkConfig } from "../../../src/accounts/config.js";
 import { AccountsError, NetworkError, NoAccountError, TurnkeyError, UsageError } from "../../../src/accounts/errors.js";
 import { fakeEnclave, jsonLeaves, tokenClaims, verificationToken } from "../fake-otp.js";
@@ -433,6 +434,68 @@ describe("loginWithEmail: the code is sealed on the device, and the login signed
     ).catch((e) => e);
     expect(plain).not.toBeInstanceOf(NoAccountError);
     expect(plain).toMatchObject({ code: "unauthenticated", status: 401 });
+  });
+
+  it("loginWithEmail's NoAccountError carries the proof it sent", async () => {
+    const w = world({
+      login: () => json({ error: { code: "not_found", message: "no account for this email" } }, 404),
+    });
+    const key = fixedKey();
+    const err = await login(w, { sessionKey: key }).catch((e) => e);
+    expect(err).toBeInstanceOf(NoAccountError);
+    const sentBody = w.sent.find((s) => s.url.endsWith("/api/v2/login/email"))!.body;
+    expect(err.proof).toEqual({
+      verificationToken: sentBody.verificationToken,
+      clientSignature: sentBody.clientSignature,
+      sessionKey: key,
+    });
+    expect(err.proof.clientSignature.publicKey).toBe(sentBody.sessionPublicKey);
+  });
+
+  it("signUpWithEmail accepts NoAccountError.proof: 404, then a sign-up with the same token, signed by the same key", async () => {
+    const enclave = fakeEnclave();
+    const sent: Sent[] = [];
+    const f = vi.fn(async (url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as Record<string, unknown>;
+      sent.push({ url, body });
+      const path = url.replace("https://accounts.test", "");
+      if (path === "/api/v2/email-codes/verify") {
+        const o = await enclave.open(body.encryptedOtpBundle as string);
+        return json({ verificationToken: verificationToken(tokenClaims(o.public_key)) });
+      }
+      if (path === "/api/v2/login/email") return json({ error: { code: "not_found", message: "no account" } }, 404);
+      if (path === "/api/v2/accounts") return json({ account: { did: null, email: "a@b.c" }, session: "s.jwt" }, 201);
+      throw new Error(`unexpected ${url}`);
+    });
+    const cfg = withFetch(f);
+    const key = fixedKey();
+    const err = await loginWithEmail(cfg, {
+      email: "a@b.c",
+      codeId: "c1",
+      code: CODE,
+      encryptionTarget: enclave.encryptionTarget,
+      sessionKey: key,
+    }).catch((e) => e);
+    expect(err).toBeInstanceOf(NoAccountError);
+    await signUpWithEmail(cfg, { email: "a@b.c", codeId: "c1", proof: (err as NoAccountError).proof }).catch((e) => e);
+    expect(sent.filter((s) => s.url.endsWith("/email-codes/verify"))).toHaveLength(1);
+    const signup = sent.find((s) => s.url.endsWith("/api/v2/accounts"))!.body as {
+      proof: { codeId: string; verificationToken: string };
+      sessionPublicKey: string;
+      signupSignature: { publicKey: string; message: string; signature: string };
+    };
+    const loginBody = sent.find((s) => s.url.endsWith("/api/v2/login/email"))!.body;
+    expect(signup.proof).toEqual({ codeId: "c1", verificationToken: loginBody.verificationToken });
+    expect(signup.sessionPublicKey).toBe(key.publicKey);
+    expect(signup.signupSignature.publicKey).toBe(key.publicKey);
+    expect(
+      p256.verify(
+        hexToBytes(signup.signupSignature.signature),
+        utf8ToBytes(signup.signupSignature.message),
+        hexToBytes(key.publicKey),
+        { lowS: false }
+      )
+    ).toBe(true);
   });
 
   it("a wrong code is accounts' 401, and nothing is sent to /login/email", async () => {

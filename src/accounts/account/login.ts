@@ -87,7 +87,8 @@ export async function requestEmailCode(
  * device. `sessionKey` defaults to a fresh P-256 pair.
  *
  * A proven code for an email with no account is NoAccountError (404 `not_found`, a subclass of
- * AccountsError): call signUpWithEmail with the same proof. Other errors are as before.
+ * AccountsError) that carries the proof it sent: `catch (e) { if (e instanceof NoAccountError)
+ * await signUpWithEmail(cfg, { email, codeId, proof: e.proof }) }`. Other errors are as before.
  *
  * Returns accounts' answer with `session` and the `sessionKey` (see EmailLoginResult). An
  * answer without `session` and both booleans is AccountsError `invalid_response`. Errors
@@ -95,7 +96,8 @@ export async function requestEmailCode(
  * `encryption_target_invalid` (a target Turnkey's enclave didn't sign).
  */
 export async function loginWithEmail(cfg: SdkConfig, args: EmailCodeArgs): Promise<EmailLoginResult> {
-  const { verificationToken, sessionKey, clientSignature } = await proveEmailCode(cfg, args);
+  const proof = await proveEmailCode(cfg, args);
+  const { verificationToken, sessionKey, clientSignature } = proof;
   const res = await send(unboundFetch(cfg), "accounts", `${normalizeUrl(cfg.accountsUrl)}/api/v2/login/email`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -110,7 +112,7 @@ export async function loginWithEmail(cfg: SdkConfig, args: EmailCodeArgs): Promi
   if (res.status === 404) {
     const err = await AccountsError.fromResponse(res);
     if (err.code === "not_found")
-      throw new NoAccountError(err.message.replace(/^not_found: /, ""), err.retryAfterSeconds);
+      throw new NoAccountError(err.message.replace(/^not_found: /, ""), err.retryAfterSeconds, proof);
     throw err;
   }
   const body = await accountsJson<Omit<EmailLoginResult, "sessionKey">>(res, isEmailLoginResult);

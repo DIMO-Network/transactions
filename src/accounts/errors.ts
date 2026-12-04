@@ -1,3 +1,4 @@
+import type { EmailCodeProof } from "./account/otp.js";
 import { AccountSdkError } from "./core/errors.js";
 
 export {
@@ -268,9 +269,17 @@ export class AccountsError extends AccountSdkError {
  */
 export class NoAccountError extends AccountsError {
   declare readonly code: "not_found";
-  constructor(message: string, retryAfterSeconds?: number) {
+  /**
+   * The email-code proof loginWithEmail built and sent: pass it to signUpWithEmail as `proof`
+   * (`signUpWithEmail(cfg, { email, codeId, proof: e.proof })`). Don't verify the code again.
+   * Always set by loginWithEmail; the constructor parameter is optional only so that older
+   * `new NoAccountError(message, retryAfterSeconds)` calls still compile.
+   */
+  readonly proof: EmailCodeProof;
+  constructor(message: string, retryAfterSeconds?: number, proof?: EmailCodeProof) {
     super("not_found", 404, message, retryAfterSeconds);
     this.name = "NoAccountError";
+    this.proof = proof as EmailCodeProof;
   }
 }
 
