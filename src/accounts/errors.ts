@@ -11,7 +11,7 @@ export {
 const describe = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
 
 /** The service a request went to. */
-export type SdkService = "accounts" | "dauth" | "directory" | "org host";
+export type SdkService = "accounts" | "dauth" | "directory" | "org host" | "turnkey";
 
 /**
  * fetch itself rejected (offline, DNS, TLS, CORS, abort) on a call to accounts, dauth
@@ -262,6 +262,19 @@ export class AccountsError extends AccountSdkError {
 }
 
 /**
+ * loginWithEmail's code was proven, but accounts has no account for the email (404
+ * `not_found`, "no account for this email"). Sign the person up: signUpWithEmail with the
+ * same proof (the code is not used up by this answer).
+ */
+export class NoAccountError extends AccountsError {
+  declare readonly code: "not_found";
+  constructor(message: string, retryAfterSeconds?: number) {
+    super("not_found", 404, message, retryAfterSeconds);
+    this.name = "NoAccountError";
+  }
+}
+
+/**
  * Signup (POST /api/v2/accounts) answered 409 `link_required`: the email belongs to an
  * existing v1 account that signup can't take over, because its email was never proven or
  * its user is already a root of the sub-org. Don't retry signup. Log in with the account's
@@ -352,7 +365,8 @@ export type TurnkeyErrorCode =
   | "no_authenticator_id"
   | "sub_org_mismatch"
   | "org_sub_org"
-  | "encryption_target_invalid";
+  | "encryption_target_invalid"
+  | "stamp_login_failed";
 
 /**
  * Turnkey answered, but not with what the SDK needs (no signature, a key that does not

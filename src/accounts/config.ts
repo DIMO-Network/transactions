@@ -12,6 +12,11 @@ export interface SdkConfig {
    */
   allowedPaymasters?: Record<number, readonly `0x${string}`[]>;
   /**
+   * Turnkey's API, for the calls the SDK makes to Turnkey itself (loginWithPasskeySession's
+   * STAMP_LOGIN). Defaults to https://api.turnkey.com.
+   */
+  turnkeyApiBaseUrl?: string;
+  /**
    * The only fetch the SDK uses, for accounts, dauth, the directory and the chain RPC.
    * Defaults to globalThis.fetch. Always called unbound, so passing `window.fetch` is fine.
    */

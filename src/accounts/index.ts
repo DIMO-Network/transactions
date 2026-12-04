@@ -30,10 +30,38 @@ export {
   loginWithPasskey,
   requestEmailCode,
 } from "./account/login.js";
-export { buildLoginSignatureMessage, type EmailCodeArgs, type SessionKeyPair } from "./account/otp.js";
+export {
+  buildLoginSignatureMessage,
+  type EmailCodeArgs,
+  type EmailCodeProof,
+  proveEmailCode,
+  type SessionKeyPair,
+} from "./account/otp.js";
 export { addPasskey, type PasskeyAttestation, type PasskeyTransport, removePasskey } from "./account/passkeys.js";
 export { removePhone } from "./account/phone.js";
 export { waitForUserOperationReceipt, type WaitForUserOperationReceiptOptions } from "./account/receipt.js";
+export {
+  addPasskeys,
+  buildSignupSignatureMessage,
+  type CreateAccountRequest,
+  type CreateAccountResponse,
+  deleteAccountWithSession,
+  deployWallet,
+  getMeWithSession,
+  loginWithPasskeySession,
+  type MePasskeysRequest,
+  type MeResponse,
+  type MeSignInRequest,
+  type PasskeyStamper,
+  recordSignInWithSession,
+  type SessionAccountView,
+  type SignupPasskey,
+  type SignupSignature,
+  signUpWithEmail,
+  type SignUpWithEmailArgs,
+  type StampedRequest,
+  type SupportedChain,
+} from "./account/session-account.js";
 export {
   deploySmartAccount,
   type GasProvider,
@@ -92,6 +120,7 @@ export {
   KeyNotAllowedError,
   LinkRequiredError,
   NetworkError,
+  NoAccountError,
   PolicyError,
   type PolicyErrorCode,
   ProvidersExhaustedError,

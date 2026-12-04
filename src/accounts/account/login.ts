@@ -1,7 +1,7 @@
 import type { TurnkeyClient } from "@turnkey/http";
 
 import { normalizeUrl, type SdkConfig, send, unboundFetch } from "../config.js";
-import { TurnkeyError } from "../errors.js";
+import { AccountsError, NoAccountError, TurnkeyError } from "../errors.js";
 import { listWalletAccounts } from "../signers/wallet-accounts.js";
 import { lookupByWallet } from "./accounts.js";
 import { type EmailCodeArgs, proveEmailCode, type SessionKeyPair } from "./otp.js";
@@ -86,6 +86,9 @@ export async function requestEmailCode(
  * sends token and signature to POST /api/v2/login/email. The code itself never leaves the
  * device. `sessionKey` defaults to a fresh P-256 pair.
  *
+ * A proven code for an email with no account is NoAccountError (404 `not_found`, a subclass of
+ * AccountsError): call signUpWithEmail with the same proof. Other errors are as before.
+ *
  * Returns accounts' answer with `session` and the `sessionKey` (see EmailLoginResult). An
  * answer without `session` and both booleans is AccountsError `invalid_response`. Errors
  * before anything is sent: UsageError `key_pair_invalid` (a bad `sessionKey`), TurnkeyError
@@ -104,6 +107,12 @@ export async function loginWithEmail(cfg: SdkConfig, args: EmailCodeArgs): Promi
       clientSignature,
     }),
   });
+  if (res.status === 404) {
+    const err = await AccountsError.fromResponse(res);
+    if (err.code === "not_found")
+      throw new NoAccountError(err.message.replace(/^not_found: /, ""), err.retryAfterSeconds);
+    throw err;
+  }
   const body = await accountsJson<Omit<EmailLoginResult, "sessionKey">>(res, isEmailLoginResult);
   return { ...body, sessionKey };
 }

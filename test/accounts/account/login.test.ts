@@ -13,7 +13,7 @@ import {
 } from "../../../src/accounts/account/login.js";
 import type { SessionKeyPair } from "../../../src/accounts/account/otp.js";
 import type { SdkConfig } from "../../../src/accounts/config.js";
-import { AccountsError, NetworkError, TurnkeyError, UsageError } from "../../../src/accounts/errors.js";
+import { AccountsError, NetworkError, NoAccountError, TurnkeyError, UsageError } from "../../../src/accounts/errors.js";
 import { fakeEnclave, jsonLeaves, tokenClaims, verificationToken } from "../fake-otp.js";
 
 // Turnkey's enclave signs encryption targets with a key tests can't use: check them against
@@ -414,6 +414,25 @@ describe("loginWithEmail: the code is sealed on the device, and the login signed
     expect(err).toBeInstanceOf(UsageError);
     expect(err).toMatchObject({ code: "key_pair_invalid" });
     expect(w.f).not.toHaveBeenCalled();
+  });
+
+  it("loginWithEmail maps 404 not_found to NoAccountError (an AccountsError), and other errors stay as they are", async () => {
+    const w = world({
+      login: () => json({ error: { code: "not_found", message: "no account for this email" } }, 404),
+    });
+    const err = await login(w).catch((e) => e);
+    expect(err).toBeInstanceOf(NoAccountError);
+    expect(err).toBeInstanceOf(AccountsError);
+    expect(err).toMatchObject({ code: "not_found", status: 404, name: "NoAccountError" });
+    const other = await login(world({ login: () => json({ error: { code: "not_found", message: "x" } }, 410) })).catch(
+      (e) => e
+    );
+    expect(other).not.toBeInstanceOf(NoAccountError);
+    const plain = await login(
+      world({ login: () => json({ error: { code: "unauthenticated", message: "x" } }, 401) })
+    ).catch((e) => e);
+    expect(plain).not.toBeInstanceOf(NoAccountError);
+    expect(plain).toMatchObject({ code: "unauthenticated", status: 401 });
   });
 
   it("a wrong code is accounts' 401, and nothing is sent to /login/email", async () => {

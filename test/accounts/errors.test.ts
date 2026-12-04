@@ -40,6 +40,7 @@ describe("error hierarchy", () => {
         "KeyNotAllowedError",
         "LinkRequiredError",
         "NetworkError",
+        "NoAccountError",
         "OrgHostError",
         "PolicyError",
         "ProvidersExhaustedError",
