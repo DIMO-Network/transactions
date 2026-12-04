@@ -14,8 +14,8 @@ const describe = (cause: unknown): string => (cause instanceof Error ? cause.mes
 export type SdkService = "accounts" | "dauth" | "directory" | "org host" | "turnkey";
 
 /**
- * fetch itself rejected (offline, DNS, TLS, CORS, abort) on a call to accounts, dauth
- * or the directory. The request may or may not have reached the server, so the outcome
+ * fetch itself rejected (offline, DNS, TLS, CORS, abort) on a call to accounts, dauth,
+ * the directory or Turnkey. The request may or may not have reached the server, so the outcome
  * is unknown: re-read state before retrying a write. `cause` is fetch's error.
  */
 export class NetworkError extends AccountSdkError {
@@ -372,13 +372,18 @@ export type TurnkeyErrorCode =
  * Turnkey answered, but not with what the SDK needs (no signature, a key that does not
  * match, an ambiguous wallet, a sub-org that does not hold the wallet: `sub_org_mismatch`,
  * a passkey that loginWithPasskey found is an org's, not a person's: `org_sub_org`, or an
- * email code's encryption target that Turnkey's enclave did not sign: `encryption_target_invalid`).
+ * email code's encryption target that Turnkey's enclave did not sign: `encryption_target_invalid`, or
+ * a passkey STAMP_LOGIN that failed or returned no session: `stamp_login_failed`, with `status` when
+ * Turnkey answered).
  */
 export class TurnkeyError extends AccountSdkError {
   declare readonly code: TurnkeyErrorCode;
-  constructor(code: TurnkeyErrorCode, message: string, options?: { cause?: unknown }) {
-    super(code, message, options);
+  /** The HTTP status of Turnkey's answer when there was one (`stamp_login_failed`): 4xx an unknown passkey or bad request, 5xx an outage. */
+  readonly status?: number;
+  constructor(code: TurnkeyErrorCode, message: string, options?: { cause?: unknown; status?: number }) {
+    super(code, message, options?.cause === undefined ? undefined : { cause: options.cause });
     this.name = "TurnkeyError";
+    if (options?.status !== undefined) this.status = options.status;
   }
 }
 

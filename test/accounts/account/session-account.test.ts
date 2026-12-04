@@ -16,7 +16,7 @@ import {
   signUpWithEmail,
 } from "../../../src/accounts/account/session-account.js";
 import type { SdkConfig } from "../../../src/accounts/config.js";
-import { AccountsError, NetworkError, UsageError } from "../../../src/accounts/errors.js";
+import { AccountsError, NetworkError, TurnkeyError, UsageError } from "../../../src/accounts/errors.js";
 import { tokenClaims, verificationToken } from "../fake-otp.js";
 
 const cfg = (f: unknown, over: Partial<SdkConfig> = {}): SdkConfig => ({
@@ -392,8 +392,28 @@ describe("loginWithPasskeySession", () => {
     expect(callOf(f)[0]).toBe("https://tk.test/public/v1/submit/stamp_login");
   });
 
-  it("an answer without a session is TurnkeyError no_signature-free: it throws", async () => {
+  it("sends expirationSeconds 1800, as email sessions last", async () => {
+    const f = vi.fn(async () =>
+      json({ activity: { status: "ACTIVITY_STATUS_COMPLETED", result: { stampLoginResult: { session: "s" } } } })
+    );
+    await loginWithPasskeySession(cfg(f), stamper, "02" + "ab".repeat(32));
+    expect(bodyOf(f).parameters.expirationSeconds).toBe("1800");
+  });
+
+  it.each([401, 503])(
+    "a non-OK Turnkey answer (%i) is TurnkeyError stamp_login_failed carrying the status",
+    async (status) => {
+      const f = vi.fn(async () => json({ code: 7, message: "no" }, status));
+      const e = await loginWithPasskeySession(cfg(f), stamper, "02" + "ab".repeat(32)).catch((x) => x);
+      expect(e).toBeInstanceOf(TurnkeyError);
+      expect(e).toMatchObject({ code: "stamp_login_failed", status });
+    }
+  );
+
+  it("an answer without a session is TurnkeyError stamp_login_failed", async () => {
     const f = vi.fn(async () => json({ activity: { status: "ACTIVITY_STATUS_COMPLETED", result: {} } }));
-    await expect(loginWithPasskeySession(cfg(f), stamper, "02" + "ab".repeat(32))).rejects.toThrow(/no session/);
+    await expect(loginWithPasskeySession(cfg(f), stamper, "02" + "ab".repeat(32))).rejects.toMatchObject({
+      code: "stamp_login_failed",
+    });
   });
 });

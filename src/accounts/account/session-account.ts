@@ -108,6 +108,9 @@ export interface SignUpWithEmailArgs {
 /** A Turnkey stamper (`@turnkey/http`'s TStamper): a passkey stamper for loginWithPasskeySession. */
 export type PasskeyStamper = ConstructorParameters<typeof TurnkeyClient>[1];
 
+/** Passkey sessions last as long as email ones (accounts' OTP_SESSION_TTL_S, 30 min). */
+const PASSKEY_SESSION_TTL_S = String(30 * 60);
+
 const PASSKEY_AUTHENTICATOR_NAME = "DIMO PASSKEY";
 
 /**
@@ -287,7 +290,7 @@ export async function recordSignInWithSession(cfg: SdkConfig, session: string, r
 /**
  * Passkey sign-in, Turnkey's way: ACTIVITY_TYPE_STAMP_LOGIN stamped by the passkey against
  * the PARENT organization (`cfg.turnkeyParentOrgId`), registering `sessionPublicKey` as a
- * short-lived API key of the passkey's user. Same request KernelSigner sends. The caller keeps
+ * short-lived API key of the passkey's user. Like KernelSigner's STAMP_LOGIN, but against the parent org and with an explicit 30 minute expiry (as email sessions; at or under accounts' SESSION_KEY_CEILING_S). The caller keeps
  * the private key and stamps with it; `session` is the JWT for the /me calls. The stamp is
  * made once by `passkeyStamper` (e.g. `@turnkey/react-native-passkey-stamper`'s or
  * `@turnkey/webauthn-stamper`'s) and sent with cfg.fetchImpl to cfg.turnkeyApiBaseUrl
@@ -306,7 +309,7 @@ export async function loginWithPasskeySession(
     type: "ACTIVITY_TYPE_STAMP_LOGIN",
     timestampMs: Date.now().toString(),
     organizationId: cfg.turnkeyParentOrgId,
-    parameters: { publicKey: sessionPublicKey, invalidateExisting: false },
+    parameters: { publicKey: sessionPublicKey, expirationSeconds: PASSKEY_SESSION_TTL_S, invalidateExisting: false },
   });
   const res = await send(unboundFetch(cfg), "turnkey", signed.url, {
     method: "POST",
@@ -321,7 +324,7 @@ export async function loginWithPasskeySession(
   }
   if (!res.ok) {
     const message = isObject(body) && typeof body.message === "string" ? body.message : `HTTP ${res.status}`;
-    throw new TurnkeyError("stamp_login_failed", `Turnkey STAMP_LOGIN failed: ${message}`);
+    throw new TurnkeyError("stamp_login_failed", `Turnkey STAMP_LOGIN failed: ${message}`, { status: res.status });
   }
   const activity = isObject(body) && isObject(body.activity) ? body.activity : undefined;
   const result = activity && isObject(activity.result) ? activity.result : undefined;

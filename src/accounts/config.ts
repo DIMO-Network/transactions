@@ -17,7 +17,7 @@ export interface SdkConfig {
    */
   turnkeyApiBaseUrl?: string;
   /**
-   * The only fetch the SDK uses, for accounts, dauth, the directory and the chain RPC.
+   * The only fetch the SDK uses, for accounts, dauth, the directory, the chain RPC and Turnkey (loginWithPasskeySession).
    * Defaults to globalThis.fetch. Always called unbound, so passing `window.fetch` is fine.
    */
   fetchImpl?: typeof fetch;
