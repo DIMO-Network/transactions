@@ -3,6 +3,7 @@ import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { ApiKeyStamper, SignatureFormat } from "@turnkey/api-key-stamper";
 import { getClientSignatureMessageForLogin } from "@turnkey/core";
 import type { TurnkeyClient } from "@turnkey/http";
+import { inspect } from "node:util";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 
 import {
@@ -450,6 +451,33 @@ describe("loginWithEmail: the code is sealed on the device, and the login signed
       sessionKey: key,
     });
     expect(err.proof.clientSignature.publicKey).toBe(sentBody.sessionPublicKey);
+  });
+
+  it("NoAccountError keeps the proof off its serialized surface, but err.proof still works", async () => {
+    const w = world({
+      login: () => json({ error: { code: "not_found", message: "no account for this email" } }, 404),
+    });
+    const key = fixedKey();
+    const err = (await login(w, { sessionKey: key }).catch((e) => e)) as NoAccountError;
+    const secrets = [key.privateKey, err.proof.verificationToken, err.proof.clientSignature.signature];
+    expect(secrets.every((x) => x.length > 10)).toBe(true);
+    const surfaces = [
+      JSON.stringify(err),
+      JSON.stringify(Object.keys(err)),
+      JSON.stringify({ ...err }),
+      JSON.stringify(Object.getOwnPropertyNames({ ...err })),
+      inspect(err, { depth: 10, showHidden: false }),
+      inspect({ wrapped: err }, { depth: 10 }),
+      String(err),
+    ];
+    for (const out of surfaces) for (const secret of secrets) expect(out).not.toContain(secret);
+    expect(Object.keys(err)).not.toContain("proof");
+    expect(Object.getOwnPropertyDescriptor(err, "proof")).toMatchObject({ enumerable: false, writable: false });
+    expect(err.proof.sessionKey).toEqual(key);
+    // AccountsError's own fields are unaffected
+    expect(err).toMatchObject({ code: "not_found", status: 404, name: "NoAccountError" });
+    expect(JSON.parse(JSON.stringify(err))).toMatchObject({ code: "not_found", status: 404, name: "NoAccountError" });
+    expect(inspect(err)).toContain("no account for this email");
   });
 
   it("signUpWithEmail accepts NoAccountError.proof: 404, then a sign-up with the same token, signed by the same key", async () => {

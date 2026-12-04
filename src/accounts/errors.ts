@@ -274,12 +274,32 @@ export class NoAccountError extends AccountsError {
    * (`signUpWithEmail(cfg, { email, codeId, proof: e.proof })`). Don't verify the code again.
    * Always set by loginWithEmail; the constructor parameter is optional only so that older
    * `new NoAccountError(message, retryAfterSeconds)` calls still compile.
+   *
+   * The proof holds the session private key and the verification token, so it is a
+   * non-enumerable property: JSON.stringify, Object.keys, spread, util.inspect and error
+   * reporters that copy enumerable fields (Sentry's ExtraErrorData) do not see it.
    */
-  readonly proof: EmailCodeProof;
+  declare readonly proof: EmailCodeProof;
   constructor(message: string, retryAfterSeconds?: number, proof?: EmailCodeProof) {
     super("not_found", 404, message, retryAfterSeconds);
     this.name = "NoAccountError";
-    this.proof = proof as EmailCodeProof;
+    Object.defineProperty(this, "proof", { value: proof, enumerable: false, writable: false, configurable: false });
+  }
+
+  /** The error's public fields; never the proof. */
+  toJSON(): Record<string, unknown> {
+    return {
+      name: this.name,
+      code: this.code,
+      status: this.status,
+      message: this.message,
+      retryAfterSeconds: this.retryAfterSeconds,
+    };
+  }
+
+  /** util.inspect / console.log output without the proof. */
+  [Symbol.for("nodejs.util.inspect.custom")](): string {
+    return `${this.name}: ${this.message} { code: '${this.code}', status: ${this.status} }`;
   }
 }
 
