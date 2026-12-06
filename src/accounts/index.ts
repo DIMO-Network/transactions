@@ -71,6 +71,13 @@ export {
   type SmartAccountOptions,
 } from "./account/smart-account.js";
 export {
+  type AppSignIn,
+  appSignInCode,
+  type AppSignInCodeOptions,
+  redeemSignInCode,
+  type RedeemSignInCodeOptions,
+} from "./auth/app-signin.js";
+export {
   createDpopProof,
   type DpopJwk,
   type DpopKey,
@@ -98,7 +105,20 @@ export {
   VEHICLE_CONTROL,
 } from "./cars/index.js";
 export { normalizeUrl, type SdkConfig } from "./config.js";
-export { type CarGrant, READ_ABILITIES, type ReadAbility } from "./core/index.js";
+export {
+  APP_SERVICE_ID,
+  APP_SERVICE_TYPE,
+  type AppProfile,
+  appProfile,
+  type AppProfileDocument,
+  type CarGrant,
+  MAX_REDIRECT_URIS,
+  READ_ABILITIES,
+  type ReadAbility,
+  REDIRECT_SERVICE_TYPE,
+  validateAppName,
+  validateRedirectUri,
+} from "./core/index.js";
 export { type AuditEntry, type DidDocument, DirectoryClient, type Head } from "./directory/client.js";
 export { verifyAuditLog } from "./directory/verify.js";
 export {
@@ -116,7 +136,9 @@ export {
   GasProxyError,
   type GasProxyErrorCode,
   HeadMovedError,
+  InvalidAppProfileError,
   InvalidDidError,
+  InvalidSignInCodeError,
   KeyNotAllowedError,
   LinkRequiredError,
   NetworkError,
@@ -128,6 +150,8 @@ export {
   type SdkService,
   SignerError,
   SigninError,
+  SignInTokenError,
+  type SignInTokenErrorCode,
   SoleOrgAdminError,
   SponsorshipError,
   TurnkeyError,

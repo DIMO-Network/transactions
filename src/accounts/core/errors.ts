@@ -29,14 +29,31 @@ export type PolicyErrorCode =
   | "commitment_invalid"
   | "service_invalid"
   | "service_conflict"
-  | "custody_key_missing";
+  | "custody_key_missing"
+  | "app_profile_invalid"
+  | "methods_required";
 
-/** An operation would break the person- or org-DID policy (spec §5), or a key failed proof of possession. */
+/** An operation would break the person-, org-, car- or app-DID policy (spec §5), or a key failed proof of possession. */
 export class PolicyError extends AccountSdkError {
   declare readonly code: PolicyErrorCode;
   constructor(code: PolicyErrorCode, message: string) {
     super(code, message);
     this.name = "PolicyError";
+  }
+}
+
+/**
+ * appProfile read a DID whose app profile (`dimo_app` and the `dimo_redirect_<n>` services)
+ * is present but breaks the profile rules: a bad name or redirect URI, a duplicate redirect,
+ * an id and type that do not go together, or app services on a controlled DID. The message
+ * says which. A document did-directory serves never has one; treat the DID as having no
+ * usable profile.
+ */
+export class InvalidAppProfileError extends AccountSdkError {
+  declare readonly code: "app_profile_invalid";
+  constructor(message: string) {
+    super("app_profile_invalid", message);
+    this.name = "InvalidAppProfileError";
   }
 }
 

@@ -6,15 +6,25 @@ export {
   AccountSdkError,
   AccountsError,
   ClockSkewError,
+  InvalidSignInCodeError,
   KeyNotAllowedError,
   NetworkError,
   type SdkService,
   SigninError,
+  SignInTokenError,
+  type SignInTokenErrorCode,
   UsageError,
   type UsageErrorCode,
 } from "../errors.js";
 export type { Signer } from "../signers/types.js";
 export { WebCryptoP256Signer } from "../signers/webcrypto.js";
+export {
+  type AppSignIn,
+  appSignInCode,
+  type AppSignInCodeOptions,
+  redeemSignInCode,
+  type RedeemSignInCodeOptions,
+} from "./app-signin.js";
 export {
   createDpopProof,
   type DpopJwk,

@@ -5,6 +5,7 @@ export {
   AccountSdkError,
   EncodingError,
   type EncodingErrorCode,
+  InvalidAppProfileError,
   PolicyError,
   type PolicyErrorCode,
 } from "./core/errors.js";
@@ -202,6 +203,36 @@ export class KeyNotAllowedError extends SigninError {
 }
 
 /**
+ * redeemSignInCode was given a code that is not one appSignInCode makes: base64url (no
+ * padding) of UTF-8 JSON with exactly `nonce`, `signature` and `key`, each a non-empty
+ * string. Nothing was sent. The code came in on the redirect, so treat this as a failed
+ * sign-in, not a bug.
+ */
+export class InvalidSignInCodeError extends AccountSdkError {
+  declare readonly code: "sign_in_code_invalid";
+  constructor(message: string) {
+    super("sign_in_code_invalid", message);
+    this.name = "InvalidSignInCodeError";
+  }
+}
+
+export type SignInTokenErrorCode = "token_malformed" | "audience_mismatch" | "key_mismatch" | "subject_invalid";
+
+/**
+ * dauth issued a token for the redeemed code, but it is not a sign-in to this app:
+ * `token_malformed` (not a JWT with a JSON claim set), `audience_mismatch` (`aud` does not
+ * contain the app's DID), `key_mismatch` (`cnf.jkt` is not the DPoP key's thumbprint) or
+ * `subject_invalid` (`sub` is not a did:dimo DID). Don't use the token.
+ */
+export class SignInTokenError extends AccountSdkError {
+  declare readonly code: SignInTokenErrorCode;
+  constructor(code: SignInTokenErrorCode, message: string) {
+    super(code, message);
+    this.name = "SignInTokenError";
+  }
+}
+
+/**
  * The device clock and dauth's (the challenge's `Issued At`) differ by more than 24 hours.
  * signIn refuses before signing rather than stamp every DPoP proof with a clock that far
  * off: fix the device clock and sign in again. `offsetMs` is dauth's clock minus the
@@ -373,7 +404,8 @@ export type UsageErrorCode =
   | "car_unknown"
   | "client_is_grantee"
   | "self_share"
-  | "token_invalid";
+  | "token_invalid"
+  | "jkt_invalid";
 
 /** The SDK was called in a way it refuses: a missing scope or config, a misbehaving DpopKey, or a guarded action. */
 export class UsageError extends AccountSdkError {

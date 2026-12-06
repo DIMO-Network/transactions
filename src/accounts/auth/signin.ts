@@ -48,11 +48,12 @@ const MAX_RETRY_MS = 5000;
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * POST with a retry on 503/429 (dauth's directory-unavailable, rate-limit and replay-cache
- * answers; the challenge stays valid), up to 3 attempts. `headers` is called per attempt so
- * a DPoP proof is fresh each time (dauth records each proof's jti). Other statuses are final.
+ * POST to dauth with a retry on 503/429 (dauth's directory-unavailable, rate-limit and
+ * replay-cache answers; the challenge stays valid), up to 3 attempts. `headers` is called per
+ * attempt so a DPoP proof is fresh each time (dauth records each proof's jti). Other statuses
+ * are final: a non-2xx is SigninError with dauth's error code.
  */
-async function post(
+export async function postDauth(
   f: typeof fetch,
   url: string,
   body: unknown,
@@ -150,6 +151,38 @@ function validateChallenge(
 }
 
 /**
+ * The first half of a sign-in, shared by signIn and appSignInCode: POST
+ * `{base}/signin/challenge` for `did`, `scope`, `audience` and the DPoP key thumbprint `jkt`,
+ * check the challenge is dauth's sign-in text for exactly that request, and sign it with
+ * `signer`. Returns what `/signin/token` takes (`nonce`, `signature`) and the clock offset
+ * measured from the challenge (see Session.clockOffsetMs). More than 24 h of skew is
+ * ClockSkewError, and a challenge for anything else is SigninError `invalid_challenge`, both
+ * before anything is signed.
+ */
+export async function signChallenge(
+  f: typeof fetch,
+  base: string,
+  args: { did: string; signer: Signer; scope: Scope[]; audience: string[]; jkt: string }
+): Promise<{ nonce: string; signature: string; clockOffsetMs: number | undefined }> {
+  const challengeReq = {
+    did: args.did,
+    scope: args.scope.join(" "),
+    jkt: args.jkt,
+    audience: args.audience,
+  };
+  const ch = await postDauth(f, `${base}/signin/challenge`, challengeReq);
+  const challenge = ch.challenge;
+  const nonce = ch.nonce;
+  if (typeof challenge !== "string" || typeof nonce !== "string") {
+    throw new SigninError("server_error", "malformed challenge response", 200);
+  }
+  const clockOffsetMs = clockOffset(challenge, Date.now());
+  validateChallenge(challenge, nonce, { did: args.did, scope: args.scope, audience: args.audience }, args.jkt);
+  const signature = await args.signer.sign(new TextEncoder().encode(challenge));
+  return { nonce, signature, clockOffsetMs };
+}
+
+/**
  * Sign in to dauth (cfg.dauthUrl) with a DID key and get a DPoP-bound access token.
  * Scope `approve` is granted only when the signing key is also a rotation key of the DID
  * (a person signs in with `#wallet`, an org with `#signing`); otherwise dauth answers 403
@@ -174,24 +207,16 @@ export async function signIn(
   if (jkt !== (await args.dpopKey.thumbprint())) {
     throw new UsageError("dpop_key_invalid", "DpopKey.thumbprint() does not match its jwk()");
   }
-  const challengeReq = {
-    did: args.did,
-    scope: args.scope.join(" "),
-    jkt,
-    audience,
-  };
   const f = unboundFetch(cfg);
-  const ch = await post(f, `${base}/signin/challenge`, challengeReq);
-  const challenge = ch.challenge;
-  const nonce = ch.nonce;
-  if (typeof challenge !== "string" || typeof nonce !== "string") {
-    throw new SigninError("server_error", "malformed challenge response", 200);
-  }
-  const clockOffsetMs = clockOffset(challenge, Date.now());
-  validateChallenge(challenge, nonce, { did: args.did, scope: args.scope, audience }, jkt);
-  const signature = await args.signer.sign(new TextEncoder().encode(challenge));
+  const { nonce, signature, clockOffsetMs } = await signChallenge(f, base, {
+    did: args.did,
+    signer: args.signer,
+    scope: args.scope,
+    audience,
+    jkt,
+  });
   const tokenUrl = `${base}/signin/token`;
-  const tok = await post(f, tokenUrl, { nonce, signature, key: args.fragment }, async () => ({
+  const tok = await postDauth(f, tokenUrl, { nonce, signature, key: args.fragment }, async () => ({
     DPoP: await createDpopProof(args.dpopKey, "POST", tokenUrl, undefined, serverNow(clockOffsetMs)),
   })).catch((err: unknown) => {
     if (err instanceof SigninError && err.code === "key_not_allowed") {

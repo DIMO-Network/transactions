@@ -1,0 +1,182 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  appProfile,
+  buildAppGenesis,
+  buildAppUpdate,
+  buildGenesis,
+  computeCid,
+  deriveDid,
+  encodeSigningPayload,
+  PolicyError,
+  type PolicyErrorCode,
+  type UnsignedOperation,
+} from "../../../src/accounts/core/index.js";
+import vectors from "../fixtures/did-ops.json";
+
+type Case = { name: string; unsigned: UnsignedOperation };
+const byName = (n: string) => (vectors.cases as unknown as Case[]).find((c) => c.name === n)!.unsigned;
+const WALLET = byName("genesis-wallet-only").rotationKeys[0]!;
+const R1 = byName("genesis-wallet-r1-signing").verificationMethods.signing!;
+const K1 = byName("genesis-wallet-k1-signing-alias").verificationMethods.signing!;
+const ORG_HOST = { type: "DimoOrgHost", endpoint: "https://org-host.example.com" };
+
+const policyCode = (fn: () => unknown): PolicyErrorCode | undefined => {
+  try {
+    fn();
+  } catch (e) {
+    expect(e).toBeInstanceOf(PolicyError);
+    return (e as PolicyError).code;
+  }
+  return undefined;
+};
+
+const genesisArgs = () => ({
+  rotationKeys: [WALLET],
+  verificationMethods: { signing: R1 },
+  name: "Fleet Example",
+  redirectUris: ["https://fleet.example/cb", "http://localhost:8787/cb"],
+});
+
+describe("buildAppGenesis", () => {
+  it("publishes the name as dimo_app and the URIs as dimo_redirect_1..n", () => {
+    const op = buildAppGenesis(genesisArgs());
+    expect(op).toEqual({
+      type: "plc_operation",
+      rotationKeys: [WALLET],
+      verificationMethods: { signing: R1 },
+      alsoKnownAs: [],
+      services: {
+        dimo_app: { type: "DimoApp", endpoint: "Fleet Example" },
+        dimo_redirect_1: { type: "DimoRedirectUri", endpoint: "https://fleet.example/cb" },
+        dimo_redirect_2: { type: "DimoRedirectUri", endpoint: "http://localhost:8787/cb" },
+      },
+      prev: null,
+    });
+    expect(deriveDid(op)).toMatch(/^did:dimo:[a-z2-7]{24}$/);
+    expect(encodeSigningPayload(op).length).toBeGreaterThan(0);
+  });
+
+  it("copies its inputs", () => {
+    const args = genesisArgs();
+    const op = buildAppGenesis(args);
+    args.rotationKeys.push(K1);
+    args.verificationMethods.signing = K1;
+    args.redirectUris.push("https://other.example/cb");
+    expect(op.rotationKeys).toEqual([WALLET]);
+    expect(op.verificationMethods).toEqual({ signing: R1 });
+    expect(appProfile(op)!.redirectUris).toHaveLength(2);
+  });
+
+  it("allows a name with no redirect URIs, and up to ten", () => {
+    expect(appProfile(buildAppGenesis({ ...genesisArgs(), redirectUris: [] }))).toEqual({
+      name: "Fleet Example",
+      redirectUris: [],
+    });
+    const ten = Array.from({ length: 10 }, (_, i) => `https://fleet.example/${i + 1}`);
+    const op = buildAppGenesis({ ...genesisArgs(), redirectUris: ten });
+    expect(op.services.dimo_redirect_10).toEqual({ type: "DimoRedirectUri", endpoint: "https://fleet.example/10" });
+    expect(appProfile(op)!.redirectUris).toEqual(ten);
+  });
+
+  const refused: [string, Partial<ReturnType<typeof genesisArgs>>, PolicyErrorCode][] = [
+    ["a bad name", { name: " Fleet" }, "app_profile_invalid"],
+    ["a bad redirect URI", { redirectUris: ["http://fleet.example/cb"] }, "app_profile_invalid"],
+    ["a duplicate redirect URI", { redirectUris: ["https://a.example/", "https://a.example/"] }, "app_profile_invalid"],
+    [
+      "eleven redirect URIs",
+      { redirectUris: Array.from({ length: 11 }, (_, i) => `https://fleet.example/${i}`) },
+      "app_profile_invalid",
+    ],
+    ["no verification method", { verificationMethods: {} as { signing: string } }, "methods_required"],
+    ["no rotation key", { rotationKeys: [] }, "rotation_keys"],
+  ];
+  for (const [label, over, code] of refused) {
+    it(`refuses ${label} (${code})`, () => {
+      expect(policyCode(() => buildAppGenesis({ ...genesisArgs(), ...over }))).toBe(code);
+    });
+  }
+});
+
+describe("buildAppUpdate", () => {
+  /** An app head that also has another key and another service. */
+  const head = () => {
+    const op = buildAppGenesis({
+      ...genesisArgs(),
+      verificationMethods: { signing: R1, "device-2": K1 } as { signing: string },
+      redirectUris: ["https://fleet.example/1", "https://fleet.example/2", "https://fleet.example/3"],
+    });
+    op.services.dimo_org_host = { ...ORG_HOST };
+    op.alsoKnownAs = ["at://fleet.example"];
+    return { cid: computeCid(op), op };
+  };
+
+  it("replaces the name, keeps every other key and service, and sets prev", () => {
+    const current = head();
+    const before = structuredClone(current.op);
+    const op = buildAppUpdate(current, { name: "Fleet Renamed" });
+    expect(op).toEqual({
+      ...before,
+      services: { ...before.services, dimo_app: { type: "DimoApp", endpoint: "Fleet Renamed" } },
+      prev: current.cid,
+    });
+    expect(current.op).toEqual(before); // the head is not touched
+  });
+
+  it("replaces the redirect URIs (renumbered from 1) and keeps the name and other services", () => {
+    const current = head();
+    const op = buildAppUpdate(current, { redirectUris: ["http://127.0.0.1:3000/cb"] });
+    expect(op.services).toEqual({
+      dimo_app: { type: "DimoApp", endpoint: "Fleet Example" },
+      dimo_redirect_1: { type: "DimoRedirectUri", endpoint: "http://127.0.0.1:3000/cb" },
+      dimo_org_host: ORG_HOST,
+    });
+    expect(op.verificationMethods).toEqual({ signing: R1, "device-2": K1 });
+    expect(op.rotationKeys).toEqual([WALLET]);
+    expect(op.alsoKnownAs).toEqual(["at://fleet.example"]);
+    expect(op.prev).toBe(current.cid);
+  });
+
+  it("can drop every redirect URI, or change both at once", () => {
+    expect(appProfile(buildAppUpdate(head(), { redirectUris: [] }))).toEqual({
+      name: "Fleet Example",
+      redirectUris: [],
+    });
+    expect(appProfile(buildAppUpdate(head(), { name: "B", redirectUris: ["https://b.example/cb"] }))).toEqual({
+      name: "B",
+      redirectUris: ["https://b.example/cb"],
+    });
+  });
+
+  it("with no change is the head with prev set", () => {
+    const current = head();
+    expect(buildAppUpdate(current, {})).toEqual({ ...current.op, prev: current.cid });
+  });
+
+  it("does not share objects with the head", () => {
+    const current = head();
+    const op = buildAppUpdate(current, {});
+    op.services.dimo_org_host!.endpoint = "https://changed.example";
+    op.verificationMethods.signing = K1;
+    op.rotationKeys.push(K1);
+    op.alsoKnownAs.push("x");
+    expect(current.op.services.dimo_org_host).toEqual(ORG_HOST);
+    expect(current.op.verificationMethods.signing).toBe(R1);
+    expect(current.op.rotationKeys).toEqual([WALLET]);
+    expect(current.op.alsoKnownAs).toEqual(["at://fleet.example"]);
+  });
+
+  it("refuses a result that breaks the rules", () => {
+    expect(policyCode(() => buildAppUpdate(head(), { name: "" }))).toBe("app_profile_invalid");
+    expect(policyCode(() => buildAppUpdate(head(), { redirectUris: ["https://a/#x"] }))).toBe("app_profile_invalid");
+    const eleven = Array.from({ length: 11 }, (_, i) => `https://fleet.example/${i}`);
+    expect(policyCode(() => buildAppUpdate(head(), { redirectUris: eleven }))).toBe("app_profile_invalid");
+  });
+
+  it("refuses a head that is not an app DID", () => {
+    const person = buildGenesis({ walletKey: WALLET });
+    expect(policyCode(() => buildAppUpdate({ cid: computeCid(person), op: person }, { name: "A" }))).toBe(
+      "app_profile_invalid"
+    );
+  });
+});

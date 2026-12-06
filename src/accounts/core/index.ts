@@ -1,9 +1,29 @@
 export { isChecksumAddress, toChecksumAddress } from "./address.js";
+export { buildAppGenesis, buildAppUpdate } from "./app-ops.js";
+export {
+  APP_SERVICE_ID,
+  APP_SERVICE_TYPE,
+  type AppProfile,
+  appProfile,
+  type AppProfileDocument,
+  assertAppDid,
+  MAX_REDIRECT_URIS,
+  REDIRECT_SERVICE_TYPE,
+  validateAppName,
+  validateRedirectUri,
+} from "./app-policy.js";
 export { assertCarDid, buildCarGenesis } from "./car-ops.js";
 export { controlCommitment, type ControlOpening, newControlSalt, verifyControlOpening } from "./control.js";
 export { type DecodedDidKey, decodeDidKey, didKeyFromCompressed, ethAddressFromDidKey } from "./didkey.js";
 export { computeCid, deriveDid, encodeOperationCbor, encodeSigningPayload } from "./encoding.js";
-export { AccountSdkError, EncodingError, type EncodingErrorCode, PolicyError, type PolicyErrorCode } from "./errors.js";
+export {
+  AccountSdkError,
+  EncodingError,
+  type EncodingErrorCode,
+  InvalidAppProfileError,
+  PolicyError,
+  type PolicyErrorCode,
+} from "./errors.js";
 export { type CarGrant, decodeCarGrant, encodeCarGrant, READ_ABILITIES, type ReadAbility } from "./odrl.js";
 export {
   buildAddKey,

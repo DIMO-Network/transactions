@@ -3,7 +3,7 @@
 TypeScript SDK for running DIMO accounts non-custodially, shipped as subpath modules of `@dimo-network/transactions`. Node 20+, browsers and React Native. All are ESM and CommonJS, with types for each.
 
 - `@dimo-network/transactions/accounts/core`: pure encoding and verification code. No `@turnkey/*`, `viem`, `@zerodev/*` or `fetch` imports (checked in the build output by `check:dist`, which `npm run build` runs, and restricted in `src/accounts/core` by `.eslintrc.cjs`, which `npm run lint:accounts` applies).
-- `@dimo-network/transactions/accounts/auth`: `signIn`, the DPoP helpers (`generateDpopKey`, `dpopKeyFromKeyPair`, `createDpopProof`, `jwkThumbprint`, `normalizeHtu`), `authedFetch`, `WebCryptoP256Signer`, the `Session`/`Scope`/`SdkConfig`/`Signer` types and the errors they throw. It loads no smart-account, passkey or Turnkey code, so no `viem`, `@zerodev/*` or `@turnkey/*`: an app that only signs in with a device key ships about 90 KB minified instead of about 330 KB.
+- `@dimo-network/transactions/accounts/auth`: `signIn`, `appSignInCode`, `redeemSignInCode`, the DPoP helpers (`generateDpopKey`, `dpopKeyFromKeyPair`, `createDpopProof`, `jwkThumbprint`, `normalizeHtu`), `authedFetch`, `WebCryptoP256Signer`, the `Session`/`Scope`/`SdkConfig`/`Signer` types and the errors they throw. It loads no smart-account, passkey or Turnkey code, so no `viem`, `@zerodev/*` or `@turnkey/*`: an app that only signs in with a device key ships about 90 KB minified instead of about 330 KB.
 - `@dimo-network/transactions/accounts/directory`: `DirectoryClient`, `verifyAuditLog` and the directory errors, with the same guarantee.
 - `@dimo-network/transactions/accounts`: the `auth` and `directory` exports plus the signers and account flows. It imports `viem`, `@zerodev/sdk`, `@zerodev/ecdsa-validator` and `@turnkey/http` when it loads (all four are dependencies of this package, so they install with it); the three entries above import none of them, so code that only needs them should import those and keep the rest out of its bundle. Every class and function is one shared copy across the entries, so `instanceof` works whichever entry threw.
 
@@ -171,6 +171,40 @@ await revokeShare(ctx, uri);
 `TurnkeyCarCustody` keeps one secp256k1 key per car in the Turnkey wallet named `car-custody`, one Ethereum account per car (account index 1', so never the person's own `m/44'/60'/0'/0/0`) at the next free `m/44'/60'/1'/0/<i>`. The `TurnkeyClient` must be stamped by the owner's own session. Signers use `sha256-text` mode, as sign-in does. `keys()` lists them oldest first; `createKey()` calls on one instance run one at a time. Two wallets with that name are `TurnkeyError` `wallet_ambiguous`.
 
 `shareCar` (scope `write`) grants read access to one car. It checks its input first and throws `UsageError` before any request for: a `to`, `vehicle` or client that is not a DID (`did_invalid`); a `to` that is the person's own DID (`self_share`); `clients` that include `to` (`client_is_grantee`: the grantee is the caller when it exchanges the grant, and dauth refuses a client assertion naming the caller, so leave `clients` out when the app itself is the grantee); no abilities (`abilities_empty`) or one outside `READ_ABILITIES`, such as `command:lock` (`ability_not_grantable`); a `validTo` that is not a valid Date after now, or an empty `purpose` (`validity_invalid`). Repeated abilities are sent once, in first-seen order. Validity starts a minute before now, the purpose defaults to `"login"`, and `clients` limits the grant to those apps. `pending` is true when the host parked the write for approval. `revokeShare` deletes a grant by its URI and refuses another repository's (`uri_foreign`) or another collection's (`uri_invalid`) before any request. `listShares` (scope `read`) decodes the grants and skips records it cannot represent. `carAccess` (scope `read`) lists who may reach a car now, as the org host computes it.
+
+## App DIDs and sign-in codes
+
+A third-party app is its own `did:dimo` DID and publishes its name and redirect URIs in its own document: the service `dimo_app` (type `DimoApp`, endpoint the name) and `dimo_redirect_1` to `dimo_redirect_10` (type `DimoRedirectUri`, endpoint a URI). Login With DIMO reads them, checks the request's redirect URI against them exactly, and shows the name.
+
+```ts
+import { appProfile, buildAppGenesis, buildAppUpdate, assertAppDid } from "@dimo-network/transactions/accounts/core";
+
+const genesis = buildAppGenesis({
+  rotationKeys: [rootKey],
+  verificationMethods: { signing: signingKey }, // #signing signs /exchange client assertions
+  name: "Fleet Example",
+  redirectUris: ["https://fleet.example/cb", "http://localhost:8787/cb"],
+});
+// Later: replace the name or the URIs; every other key and service is kept and prev is the head's cid.
+const update = buildAppUpdate(await directory.head(appDid), { redirectUris: ["https://fleet.example/cb"] });
+
+const doc = await directory.resolve(appDid);
+const profile = doc && appProfile(doc); // { name, redirectUris } | null
+```
+
+The rules are did-directory's (`pkg/app`), which refuses any operation that breaks them, and the SDK applies the same ones when building and reading. `validateAppName` and `validateRedirectUri` return why a value is refused, or null. A name is 1 to 64 code points of valid UTF-8, with no leading or trailing whitespace and no character of category Cc, Cf (bidi overrides and zero-width characters among them), Zl or Zp. A redirect URI is at most 512 bytes of printable ASCII (write non-ASCII escaped), starts with the lower-case `https://`, or `http://` when the hostname is exactly `localhost`, `127.0.0.1` or `::1` (`[::1]`), and has a host, no userinfo and no `#`. It is compared as written; nothing is normalized. The service ids and types go both ways (`DimoApp` only as `dimo_app`, `DimoRedirectUri` only as `dimo_redirect_1` to `_10`), redirects are distinct, a redirect needs `dimo_app`, and a car DID carries none of them. `appProfile` returns null when the DID has no `dimo_app` and throws `InvalidAppProfileError` when the profile is there but breaks a rule. Person and org DIDs can't publish these services; `assertPersonDid` and `assertOrgDid` refuse them as before.
+
+Signing a person in to an app uses a sign-in code: a dauth `/signin` challenge for audience `[app]` and scope `read`, bound to the app's own DPoP key. The app's backend makes a fresh DPoP key per attempt and sends its thumbprint (`jkt`) in the login URL. The login, after the person signs in, calls `appSignInCode` and returns the code to the app:
+
+```ts
+// In the login: the person's #wallet signs the challenge.
+const code = await appSignInCode({ dauthUrl, did: personDid, signer: wallet, fragment: "wallet", app: appDid, jkt });
+
+// On the app's backend, with the key whose thumbprint was jkt:
+const { did, token, expiresAt, scope } = await redeemSignInCode({ dauthUrl, code, dpopKey, app: appDid });
+```
+
+The code is base64url (no padding) of the UTF-8 JSON `{"nonce","signature","key"}`, exactly the body of `/signin/token`, so it carries no token. Only the holder of the app's DPoP key can redeem it, once, within the challenge's 5 minutes. `redeemSignInCode` posts it with a DPoP proof and checks that the token's `aud` contains the app, `cnf.jkt` is the key's thumbprint and `sub` is a `did:dimo` DID; the token comes straight from dauth over TLS, so its signature is not checked. It throws `InvalidSignInCodeError` for a malformed code (before any request), `SigninError` when dauth refuses (`invalid_grant` for a used or expired code, `invalid_dpop_proof` for another key) and `SignInTokenError` (`audience_mismatch`, `key_mismatch`, `subject_invalid`, `token_malformed`) when the token is not this app's. dauth accepts an app DID as an audience only once it serves that change (an app DID with a `dimo_app` profile, alone, with scope `read`); before then `appSignInCode` gets `SigninError` `invalid_request`.
 
 ## Persisting keys and the session (browsers)
 
