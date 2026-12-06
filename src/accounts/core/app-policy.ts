@@ -37,12 +37,19 @@ const SURROGATE = /\p{Cs}/u;
 /** Go's strings.TrimSpace trims unicode.IsSpace, which is the White_Space property. */
 const EDGE_SPACE = /^\p{White_Space}|\p{White_Space}$/u;
 const FORBIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+const LETTER_OR_NUMBER = /[\p{L}\p{N}]/u;
+const LEADING_MARK = /^\p{M}/u;
+const MARK_RUN = /\p{M}{5}/u;
+/** Blank-looking fillers: Hangul choseong, jungseong, letter and halfwidth fillers, and the braille blank. */
+const FILLER = /[\u115f\u1160\u3164\uffa0\u2800]/u;
 
 /**
  * The app name rule. Returns null for a valid name, else why it is not: valid UTF-8 (no lone
  * surrogate) of 1 to 64 Unicode code points, equal to its own trim (no leading or trailing
- * White_Space), and no code point in category Cc, Cf (bidi overrides and zero-width
- * characters among them), Zl or Zp.
+ * White_Space), no code point in category Cc, Cf (bidi overrides and zero-width characters
+ * among them), Zl or Zp, at least one letter (L*) or number (N*), no mark (M*) first, at most
+ * 4 marks in a row, and none of the blank-looking fillers U+115F, U+1160, U+3164, U+FFA0 and
+ * U+2800.
  */
 export function validateAppName(name: string): string | null {
   if (typeof name !== "string") return "app name must be a string";
@@ -54,6 +61,14 @@ export function validateAppName(name: string): string | null {
   if (bad) {
     const cp = bad[0].codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0");
     return `app name must not contain the control or format character U+${cp}`;
+  }
+  if (!LETTER_OR_NUMBER.test(name)) return "app name must contain a letter or a number";
+  if (LEADING_MARK.test(name)) return "app name must not start with a combining mark";
+  if (MARK_RUN.test(name)) return "app name must not have more than 4 combining marks in a row";
+  const filler = FILLER.exec(name);
+  if (filler) {
+    const cp = filler[0].codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0");
+    return `app name must not contain the blank filler U+${cp}`;
   }
   return null;
 }

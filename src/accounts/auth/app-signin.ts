@@ -5,7 +5,7 @@ import { DID_RE } from "../core/encoding.js";
 import { InvalidSignInCodeError, SigninError, SignInTokenError, UsageError } from "../errors.js";
 import type { Signer } from "../signers/types.js";
 import { createDpopProof, type DpopKey, jwkThumbprint, publicJwk } from "./dpop.js";
-import { postDauth, signChallenge } from "./signin.js";
+import { clockOffsetFrom, postDauth, serverNow, signChallenge } from "./signin.js";
 
 /** An RFC 7638 SHA-256 thumbprint: 43 base64url characters, no padding (dauth's jktPattern). */
 const JKT_RE = /^[A-Za-z0-9_-]{43}$/;
@@ -145,12 +145,15 @@ function jwtClaims(token: string): Record<string, unknown> | undefined {
  * `{dauthUrl}/signin/token` with a DPoP proof from `dpopKey`, then checks the token is a
  * sign-in to this app: `aud` contains `app`, `cnf.jkt` is the key's thumbprint and `sub` is a
  * did:dimo DID. The token comes straight from dauth over TLS, so its signature is not checked
- * here (as with an ID token from an OIDC token endpoint).
+ * here (as with an ID token from an OIDC token endpoint). When dauth refuses the proof
+ * (`invalid_dpop_proof`) and its Date header shows this clock 5 s or more off its own, the
+ * proof is made once more on dauth's clock.
  *
  * Throws InvalidSignInCodeError (a malformed code) or UsageError (`app` not a did:dimo DID,
  * `dpop_key_invalid`) before any request; SigninError when dauth refuses (a used or expired
  * code `invalid_grant`, another key's proof `invalid_dpop_proof`) or answers with no token;
- * SignInTokenError when the token is not for this app and key; NetworkError.
+ * ClockSkewError when dauth's Date is more than 24 h off this clock; SignInTokenError when
+ * the token is not for this app and key; NetworkError.
  */
 export async function redeemSignInCode(args: RedeemSignInCodeOptions): Promise<AppSignIn> {
   if (typeof args.app !== "string" || !DID_RE.test(args.app)) {
@@ -162,9 +165,34 @@ export async function redeemSignInCode(args: RedeemSignInCodeOptions): Promise<A
     throw new UsageError("dpop_key_invalid", "DpopKey.thumbprint() does not match its jwk()");
   }
   const tokenUrl = `${normalizeUrl(args.dauthUrl)}/signin/token`;
-  const tok = await postDauth(unboundFetch(args), tokenUrl, body, async () => ({
-    DPoP: await createDpopProof(args.dpopKey, "POST", tokenUrl),
-  }));
+  const f = unboundFetch(args);
+  let clockOffsetMs: number | undefined;
+  let answered: { date: number; receivedAt: number } | undefined;
+  const post = () =>
+    postDauth(
+      f,
+      tokenUrl,
+      body,
+      async () => ({
+        DPoP: await createDpopProof(args.dpopKey, "POST", tokenUrl, undefined, serverNow(clockOffsetMs)),
+      }),
+      (res, receivedAt) => {
+        const date = Date.parse(res.headers.get("date") ?? "");
+        answered = Number.isFinite(date) ? { date, receivedAt } : undefined;
+      }
+    );
+  let tok: Record<string, unknown>;
+  try {
+    tok = await post();
+  } catch (err) {
+    // dauth takes a proof's iat at most 60 s ahead of its clock, and keeps the challenge when
+    // it refuses one. When this clock is 5 s or more off the refusal's Date header, sign the
+    // proof once more on dauth's clock; more than 24 h off is ClockSkewError.
+    if (!(err instanceof SigninError && err.code === "invalid_dpop_proof" && answered !== undefined)) throw err;
+    clockOffsetMs = clockOffsetFrom(answered.date, answered.receivedAt);
+    if (clockOffsetMs === undefined) throw err;
+    tok = await post();
+  }
   if (
     typeof tok.token !== "string" ||
     typeof tok.expires_in !== "number" ||

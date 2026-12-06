@@ -5,6 +5,7 @@ import { appSignInCode, redeemSignInCode } from "../../../src/accounts/auth/app-
 import { generateDpopKey, jwkThumbprint } from "../../../src/accounts/auth/dpop.js";
 import { verifyOpSignature } from "../../../src/accounts/core/index.js";
 import {
+  ClockSkewError,
   InvalidSignInCodeError,
   NetworkError,
   SigninError,
@@ -290,6 +291,115 @@ describe("redeemSignInCode", () => {
     }).catch((e: unknown) => e);
     expect(used).toBeInstanceOf(SigninError);
     expect(used).toMatchObject({ code: "invalid_grant", status: 401 });
+  });
+
+  describe("a backend clock that is off dauth's", () => {
+    /**
+     * dauth's /signin/token with its own clock `skewMs` from ours: a proof whose iat is more
+     * than 60 s ahead or 300 s behind its clock is refused (400 invalid_dpop_proof, the
+     * challenge kept), and every answer carries its Date header.
+     */
+    function skewedDauth(
+      jkt: string,
+      skewMs: number,
+      opts: { date?: boolean; always?: "invalid_dpop_proof" | "invalid_grant" } = {}
+    ) {
+      const iats: number[] = [];
+      const handler: Handler = async (_url, init) => {
+        const server = Date.now() + skewMs;
+        const headers: Record<string, string> = { "content-type": "application/json" };
+        if (opts.date !== false) headers.date = new Date(server).toUTCString();
+        const answer = (body: unknown, status: number) => new Response(JSON.stringify(body), { status, headers });
+        const [, claims] = proofParts(new Headers(init.headers).get("DPoP")!);
+        iats.push(claims.iat);
+        const now = Math.floor(server / 1000);
+        if (opts.always === "invalid_grant") {
+          return answer({ error: "invalid_grant", error_description: "challenge not found" }, 401);
+        }
+        if (opts.always === "invalid_dpop_proof" || claims.iat > now + 60 || claims.iat < now - 300) {
+          return answer({ error: "invalid_dpop_proof", error_description: "iat outside the allowed window" }, 400);
+        }
+        const token = jwt({ sub: PERSON, aud: [APP], cnf: { jkt }, scope: "read" });
+        return answer({ token, token_type: "DPoP", expires_in: 3600, scope: "read" }, 200);
+      };
+      return { handler, iats, serverSeconds: () => Math.floor((Date.now() + skewMs) / 1000) };
+    }
+
+    const redeem = async (handler: Handler, dpopKey: Awaited<ReturnType<typeof generateDpopKey>>) => {
+      const f = router({ [DAUTH]: handler });
+      const res = await redeemSignInCode({
+        dauthUrl: DAUTH,
+        code: codeOf(CODE),
+        dpopKey,
+        app: APP,
+        fetchImpl: fetchOf(f),
+      }).catch((e: unknown) => e);
+      return { res, calls: f.mock.calls.length };
+    };
+
+    it("retries once with the proof's iat on dauth's clock (its Date header) when this clock runs fast", async () => {
+      const dpopKey = await generateDpopKey();
+      const dauth = skewedDauth(await dpopKey.thumbprint(), -120_000); // our clock is 2 minutes fast
+      const { res, calls } = await redeem(dauth.handler, dpopKey);
+      expect(res).toMatchObject({ did: PERSON, scope: ["read"] });
+      expect(calls).toBe(2);
+      expect(dauth.iats[0]! - dauth.serverSeconds()).toBeGreaterThanOrEqual(119);
+      expect(Math.abs(dauth.iats[1]! - dauth.serverSeconds())).toBeLessThanOrEqual(2);
+    });
+
+    it("and when it runs slow", async () => {
+      const dpopKey = await generateDpopKey();
+      const dauth = skewedDauth(await dpopKey.thumbprint(), 600_000); // 10 minutes slow
+      const { res, calls } = await redeem(dauth.handler, dpopKey);
+      expect(res).toMatchObject({ did: PERSON });
+      expect(calls).toBe(2);
+    });
+
+    it("retries only once", async () => {
+      const dpopKey = await generateDpopKey();
+      const dauth = skewedDauth(await dpopKey.thumbprint(), -120_000, { always: "invalid_dpop_proof" });
+      const { res, calls } = await redeem(dauth.handler, dpopKey);
+      expect(res).toBeInstanceOf(SigninError);
+      expect(res).toMatchObject({ code: "invalid_dpop_proof" });
+      expect(calls).toBe(2);
+    });
+
+    it("does not retry without a Date header, or when the Date agrees with this clock", async () => {
+      const dpopKey = await generateDpopKey();
+      const jkt = await dpopKey.thumbprint();
+      for (const dauth of [
+        skewedDauth(jkt, -120_000, { date: false }),
+        skewedDauth(jkt, 0, { always: "invalid_dpop_proof" }),
+      ]) {
+        const { res, calls } = await redeem(dauth.handler, dpopKey);
+        expect(res).toMatchObject({ name: "SigninError", code: "invalid_dpop_proof" });
+        expect(calls).toBe(1);
+      }
+    });
+
+    it("does not retry another refusal, whatever the Date says", async () => {
+      const dpopKey = await generateDpopKey();
+      const dauth = skewedDauth(await dpopKey.thumbprint(), -120_000, { always: "invalid_grant" });
+      const { res, calls } = await redeem(dauth.handler, dpopKey);
+      expect(res).toMatchObject({ name: "SigninError", code: "invalid_grant" });
+      expect(calls).toBe(1);
+    });
+
+    it("refuses to correct a clock more than 24 hours off (ClockSkewError)", async () => {
+      const dpopKey = await generateDpopKey();
+      const dauth = skewedDauth(await dpopKey.thumbprint(), -2 * 86_400_000);
+      const { res, calls } = await redeem(dauth.handler, dpopKey);
+      expect(res).toBeInstanceOf(ClockSkewError);
+      expect(calls).toBe(1);
+    });
+
+    it("ignores a skewed Date on a success", async () => {
+      const dpopKey = await generateDpopKey();
+      const dauth = skewedDauth(await dpopKey.thumbprint(), -30_000); // within dauth's window
+      const { res, calls } = await redeem(dauth.handler, dpopKey);
+      expect(res).toMatchObject({ did: PERSON });
+      expect(calls).toBe(1);
+    });
   });
 
   it("wraps a fetch rejection in NetworkError", async () => {

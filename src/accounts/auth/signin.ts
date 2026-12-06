@@ -51,26 +51,31 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
  * POST to dauth with a retry on 503/429 (dauth's directory-unavailable, rate-limit and
  * replay-cache answers; the challenge stays valid), up to 3 attempts. `headers` is called per
  * attempt so a DPoP proof is fresh each time (dauth records each proof's jti). Other statuses
- * are final: a non-2xx is SigninError with dauth's error code.
+ * are final: a non-2xx is SigninError with dauth's error code. `onAnswer` sees the final
+ * response's headers, and when it arrived, before the body is read.
  */
 export async function postDauth(
   f: typeof fetch,
   url: string,
   body: unknown,
-  headers: () => Promise<Record<string, string>> | Record<string, string> = () => ({})
+  headers: () => Promise<Record<string, string>> | Record<string, string> = () => ({}),
+  onAnswer?: (res: Response, receivedAt: number) => void
 ): Promise<Record<string, unknown>> {
   let res: Response;
+  let receivedAt: number;
   for (let attempt = 1; ; attempt++) {
     res = await send(f, "dauth", url, {
       method: "POST",
       headers: { "content-type": "application/json", ...(await headers()) },
       body: JSON.stringify(body),
     });
+    receivedAt = Date.now();
     if ((res.status !== 503 && res.status !== 429) || attempt >= MAX_ATTEMPTS) break;
     const seconds = parseRetryAfter(res.headers.get("retry-after"));
     await res.body?.cancel().catch(() => {});
     await sleep(seconds === undefined ? DEFAULT_RETRY_MS : Math.min(seconds * 1000, MAX_RETRY_MS));
   }
+  onAnswer?.(res, receivedAt);
   const text = await res.text();
   let data: unknown;
   try {
@@ -115,7 +120,16 @@ function clockOffset(challenge: string, receivedAt: number): number | undefined 
   if (issued === undefined || !RFC3339.test(issued)) return undefined;
   const at = Date.parse(issued);
   if (!Number.isFinite(at)) return undefined;
-  const offset = at - receivedAt;
+  return clockOffsetFrom(at, receivedAt);
+}
+
+/**
+ * dauth's clock minus the device's, from a time dauth stated (`serverMs`) in an answer that
+ * arrived at `receivedAt`: undefined within 5 s (rounding and latency), ClockSkewError above
+ * 24 h.
+ */
+export function clockOffsetFrom(serverMs: number, receivedAt: number): number | undefined {
+  const offset = serverMs - receivedAt;
   if (Math.abs(offset) > MAX_CLOCK_SKEW_MS) throw new ClockSkewError(offset);
   return Math.abs(offset) >= CLOCK_SKEW_TOLERANCE_MS ? offset : undefined;
 }
