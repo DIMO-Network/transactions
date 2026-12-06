@@ -187,6 +187,8 @@ const genesis = buildAppGenesis({
 });
 // Later: replace the name or the URIs; every other key and service is kept and prev is the head's cid.
 const update = buildAppUpdate(await directory.head(appDid), { redirectUris: ["https://fleet.example/cb"] });
+// The same call gives an existing plain DID (no services, no #wallet or #dimo_org, not a car) its first profile.
+const first = buildAppUpdate(await directory.head(plainDid), { name: "Fleet Example", redirectUris });
 
 const doc = await directory.resolve(appDid);
 const profile = doc && appProfile(doc); // { name, redirectUris } | null

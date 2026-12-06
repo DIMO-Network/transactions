@@ -180,3 +180,99 @@ describe("buildAppUpdate", () => {
     );
   });
 });
+
+describe("buildAppUpdate on a DID with no profile yet", () => {
+  /** A plain DID: rotation keys, one #signing, no services, no aliases (the v2 demo app's DID). */
+  const plain = (over: Partial<UnsignedOperation> = {}): UnsignedOperation => ({
+    type: "plc_operation",
+    rotationKeys: [K1],
+    verificationMethods: { signing: K1 },
+    alsoKnownAs: [],
+    services: {},
+    prev: null,
+    ...over,
+  });
+  const update = (op: UnsignedOperation, changes: Parameters<typeof buildAppUpdate>[1] = { name: "Demo App" }) =>
+    buildAppUpdate({ cid: computeCid(op), op }, changes);
+
+  it("gives a plain DID its first profile, keeping its keys and setting prev", () => {
+    const head = plain();
+    const op = update(head, { name: "Demo App", redirectUris: ["http://localhost:8787/cb"] });
+    expect(op).toEqual({
+      type: "plc_operation",
+      rotationKeys: [K1],
+      verificationMethods: { signing: K1 },
+      alsoKnownAs: [],
+      services: {
+        dimo_app: { type: "DimoApp", endpoint: "Demo App" },
+        dimo_redirect_1: { type: "DimoRedirectUri", endpoint: "http://localhost:8787/cb" },
+      },
+      prev: computeCid(head),
+    });
+    expect(appProfile(op)).toEqual({ name: "Demo App", redirectUris: ["http://localhost:8787/cb"] });
+    // A later update treats it as an app.
+    expect(appProfile(buildAppUpdate({ cid: computeCid(op), op }, { name: "Renamed" }))!.name).toBe("Renamed");
+  });
+
+  it("also with several rotation keys and an earlier prev", () => {
+    const head = plain({ rotationKeys: [K1, WALLET], prev: "bafyprev" });
+    expect(update(head).rotationKeys).toEqual([K1, WALLET]);
+  });
+
+  it("needs a name for the first profile", () => {
+    expect(policyCode(() => update(plain(), { redirectUris: ["https://demo.example/cb"] }))).toBe(
+      "app_profile_invalid"
+    );
+    expect(policyCode(() => update(plain(), {}))).toBe("app_profile_invalid");
+  });
+
+  it("refuses a person DID (#wallet), with or without a repository", () => {
+    for (const name of [
+      "genesis-wallet-only",
+      "genesis-wallet-r1-signing",
+      "update-add-device",
+      "person-update-add-org-host",
+      "person-update-add-dimo-org",
+    ]) {
+      expect(
+        policyCode(() => update(byName(name))),
+        name
+      ).toBe("app_profile_invalid");
+    }
+    expect(policyCode(() => update(plain({ verificationMethods: { signing: K1, wallet: WALLET } })))).toBe(
+      "app_profile_invalid"
+    );
+  });
+
+  it("refuses an org DID", () => {
+    for (const name of ["org-genesis", "org-update-add-dimo-org"]) {
+      expect(
+        policyCode(() => update(byName(name))),
+        name
+      ).toBe("app_profile_invalid");
+    }
+    // A #dimo_org key alone marks an org (or a person's repository), services or not.
+    const dimoOrg = byName("org-update-add-dimo-org").verificationMethods.dimo_org!;
+    expect(policyCode(() => update(plain({ verificationMethods: { signing: K1, dimo_org: dimoOrg } })))).toBe(
+      "app_profile_invalid"
+    );
+  });
+
+  it("refuses a car", () => {
+    expect(policyCode(() => update(byName("car-genesis-k1-custody")))).toBe("services_not_allowed");
+    expect(
+      policyCode(() => update(plain({ controlCommitment: byName("car-genesis-k1-custody").controlCommitment! })))
+    ).toBe("services_not_allowed");
+  });
+
+  it("refuses a DID that already carries any service", () => {
+    expect(policyCode(() => update(plain({ services: { other: { type: "X", endpoint: "y" } } })))).toBe(
+      "app_profile_invalid"
+    );
+    expect(policyCode(() => update(plain({ services: { dimo_org_host: ORG_HOST } })))).toBe("app_profile_invalid");
+  });
+
+  it("refuses a tombstone", () => {
+    expect(policyCode(() => update(byName("tombstone")))).toBe("app_profile_invalid");
+  });
+});
