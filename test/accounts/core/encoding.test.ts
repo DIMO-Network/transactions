@@ -97,6 +97,41 @@ describe("encodeSigningPayload Go edge cases", () => {
   });
 });
 
+describe("the car fields (effectiveAt, revokeSince)", () => {
+  const named = (n: string) => cases.find((c) => c.name === n)!;
+  it("the vectors cover a car tombstone with effectiveAt, a transfer, and a revoke_since with both times", () => {
+    expect(named("car-tombstone-hard").unsigned.effectiveAt).toBe("2026-12-08T12:00:00Z");
+    expect(named("car-transfer").unsigned).toMatchObject({
+      type: "dimo_transfer",
+      effectiveAt: "2026-06-01T00:00:00Z",
+    });
+    expect(named("car-transfer").unsigned.controlCommitment).toBeDefined();
+    expect(named("car-revoke-since").unsigned).toMatchObject({
+      type: "dimo_revoke_since",
+      effectiveAt: "2026-09-02T00:00:00Z",
+      revokeSince: "2026-09-01T00:00:00Z",
+    });
+  });
+  it("go between services and prev, in Go's struct order, each only when set", () => {
+    const op = named("car-revoke-since").unsigned;
+    const s = new TextDecoder().decode(encodeSigningPayload(op));
+    expect(s).toMatch(
+      /,"services":\{\},"controlCommitment":"sha256:[^"]+","effectiveAt":"2026-09-02T00:00:00Z","revokeSince":"2026-09-01T00:00:00Z","prev":"Qm/
+    );
+    const { effectiveAt, revokeSince, controlCommitment, ...bare } = op;
+    void [effectiveAt, revokeSince, controlCommitment];
+    const t = new TextDecoder().decode(encodeSigningPayload(bare));
+    expect(t).not.toMatch(/effectiveAt|revokeSince|controlCommitment/);
+  });
+  it("are hashed into the CBOR, so changing either changes it", () => {
+    const op: UnsignedOperation = { ...named("car-transfer").unsigned, revokeSince: "2026-05-01T00:00:00Z" };
+    const base = bytesToHex(encodeOperationCbor(op));
+    expect(bytesToHex(encodeOperationCbor({ ...op, revokeSince: "2026-05-01T00:00:01Z" }))).not.toBe(base);
+    expect(bytesToHex(encodeOperationCbor({ ...op, effectiveAt: "2026-06-01T00:00:01Z" }))).not.toBe(base);
+    expect(bytesToHex(encodeOperationCbor(op))).toContain(bytesToHex(new TextEncoder().encode("revokeSince")));
+  });
+});
+
 describe("encodeOperationCbor", () => {
   it.each(cases)("matches fxamacker byte for byte: $name", (c) => {
     expect(bytesToHex(encodeOperationCbor(c.unsigned))).toBe(c.cborHex);

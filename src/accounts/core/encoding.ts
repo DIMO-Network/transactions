@@ -68,7 +68,15 @@ function goMap(o: Record<string, string>): string {
   );
 }
 
-/** Bytes identical to Go's json.Marshal of the unsigned operation (the signing payload). */
+/** `,"name":"value"`, or nothing when unset: Go's `omitempty` on a *string field. */
+const optional = (name: string, value: string | undefined): string =>
+  value === undefined ? "" : "," + goString(name) + ":" + goString(value);
+
+/**
+ * Bytes identical to Go's json.Marshal of the unsigned operation (the signing payload): the
+ * fields in did-directory's struct order, with controlCommitment, effectiveAt and revokeSince
+ * between services and prev, each only when set.
+ */
 export function encodeSigningPayload(op: UnsignedOperation): Uint8Array {
   const services =
     "{" +
@@ -90,14 +98,19 @@ export function encodeSigningPayload(op: UnsignedOperation): Uint8Array {
     goArray(op.alsoKnownAs) +
     ',"services":' +
     services +
-    (op.controlCommitment === undefined ? "" : ',"controlCommitment":' + goString(op.controlCommitment)) +
+    optional("controlCommitment", op.controlCommitment) +
+    optional("effectiveAt", op.effectiveAt) +
+    optional("revokeSince", op.revokeSince) +
     ',"prev":' +
     (op.prev === null ? "null" : goString(op.prev)) +
     "}";
   return enc.encode(json);
 }
 
-/** DAG-CBOR of the operation: six fields, plus controlCommitment when set (matches fxamacker canonical encoding). */
+/**
+ * DAG-CBOR of the operation: six fields, plus controlCommitment, effectiveAt and revokeSince
+ * when set (matches fxamacker canonical encoding: keys sorted length first).
+ */
 export function encodeOperationCbor(op: UnsignedOperation): Uint8Array {
   return cborEncode({
     type: op.type,
@@ -106,6 +119,8 @@ export function encodeOperationCbor(op: UnsignedOperation): Uint8Array {
     alsoKnownAs: op.alsoKnownAs,
     services: op.services,
     ...(op.controlCommitment === undefined ? {} : { controlCommitment: op.controlCommitment }),
+    ...(op.effectiveAt === undefined ? {} : { effectiveAt: op.effectiveAt }),
+    ...(op.revokeSince === undefined ? {} : { revokeSince: op.revokeSince }),
     prev: op.prev,
   });
 }

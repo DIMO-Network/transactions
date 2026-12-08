@@ -5,13 +5,22 @@ import { hexToBytes } from "@noble/hashes/utils.js";
 import { base64url } from "@scure/base";
 import { describe, expect, it } from "vitest";
 
-import { derToRaw, didKeyFromCompressed, rsToSig, verifyOpSignature } from "../../../src/accounts/core/index.js";
+import {
+  derToRaw,
+  didKeyFromCompressed,
+  encodeSigningPayload,
+  rsToSig,
+  type UnsignedOperation,
+  verifyOpSignature,
+} from "../../../src/accounts/core/index.js";
 import vectors from "../fixtures/did-ops.json";
 
 const cases = vectors.cases as unknown as {
   name: string;
+  unsigned: UnsignedOperation;
   payloadHex: string;
   signerDidKey: string;
+  signerPrivateKeyHex: string;
   sig: string;
 }[];
 const b64 = (b: Uint8Array) => base64url.encode(b).replace(/=+$/, "");
@@ -19,6 +28,17 @@ const b64 = (b: Uint8Array) => base64url.encode(b).replace(/=+$/, "");
 describe("verifyOpSignature", () => {
   it.each(cases)("verifies vector signature: $name", (c) => {
     expect(verifyOpSignature(hexToBytes(c.payloadHex), c.sig, c.signerDidKey)).toBe(true);
+  });
+  it.each(cases)("the SDK's own payload verifies under the vector signature: $name", (c) => {
+    expect(verifyOpSignature(encodeSigningPayload(c.unsigned), c.sig, c.signerDidKey)).toBe(true);
+  });
+  // Go signs with decred's RFC 6979 ecdsa.Sign (low S), as noble does by default: signing the SDK's
+  // payload with the vector key must give Go's signature, byte for byte.
+  it.each(cases)("signing the SDK's payload with the vector key gives Go's signature: $name", (c) => {
+    const priv = hexToBytes(c.signerPrivateKeyHex);
+    expect(didKeyFromCompressed("secp256k1", secp256k1.getPublicKey(priv, true))).toBe(c.signerDidKey);
+    const sig = secp256k1.sign(sha256(encodeSigningPayload(c.unsigned)), priv, { prehash: false });
+    expect(b64(sig)).toBe(c.sig);
   });
   it("rejects a tampered payload", () => {
     const c = cases[0]!;

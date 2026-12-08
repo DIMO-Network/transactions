@@ -38,4 +38,4 @@ export { assertOrgDid } from "./org-policy.js";
 export { buildPersonOrgHostUpdate, buildPersonOrgKeyUpdate } from "./person-repo-ops.js";
 export { assertPersonDid, isValidFragment } from "./policy.js";
 export { derToRaw, rsToSig, verifyOpSignature } from "./signature.js";
-export type { KeyCurve, Operation, UnsignedOperation } from "./types.js";
+export type { KeyCurve, Operation, OperationType, UnsignedOperation } from "./types.js";
