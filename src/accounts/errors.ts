@@ -405,7 +405,9 @@ export type UsageErrorCode =
   | "client_is_grantee"
   | "self_share"
   | "token_invalid"
-  | "jkt_invalid";
+  | "jkt_invalid"
+  | "device_key_invalid"
+  | "language_invalid";
 
 /** The SDK was called in a way it refuses: a missing scope or config, a misbehaving DpopKey, or a guarded action. */
 export class UsageError extends AccountSdkError {

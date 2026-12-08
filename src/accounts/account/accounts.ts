@@ -2,12 +2,13 @@ import { authedFetch } from "../auth/fetch.js";
 import { requireScopes } from "../auth/scopes.js";
 import type { Session } from "../auth/signin.js";
 import { normalizeUrl, type SdkConfig, send, unboundFetch } from "../config.js";
-import { decodeDidKey, SIGNUP_POP_MESSAGE, verifyOpSignature } from "../core/index.js";
+import { SIGNUP_POP_MESSAGE, verifyOpSignature } from "../core/index.js";
 import { AccountsError, LinkRequiredError, PolicyError, UsageError } from "../errors.js";
 import type { Signer } from "../signers/types.js";
 import { proveEmailCode, type SessionKeyPair } from "./otp.js";
 import type { PasskeyAttestation, PasskeyTransport } from "./passkeys.js";
 import { accountsJson, isObject } from "./response.js";
+import type { MeSignInRequest } from "./session-account.js";
 
 /** accounts' SupportedChains enum (src/models/enums.ts). */
 export type AccountChain = "POLYGON" | "ETHEREUM" | "BASE";
@@ -164,18 +165,34 @@ export async function getMe(cfg: SdkConfig, args: { session: Session }): Promise
   return accountsJson<AccountView>(res, isAccountView);
 }
 
+/** A device key as accounts takes it: base64url without padding, 22 to 64 characters (16 to 48 bytes). */
+const DEVICE_KEY_RE = /^[A-Za-z0-9_-]{22,64}$/;
+const LANGUAGES: readonly string[] = ["en", "es", "ja"];
+
 /**
- * POST /api/v2/me/sign-ins (scope `write`) with `{ deviceKey }`: tell accounts a device
- * key signed in. `deviceKey` must be a did:key. Resolves on 202.
+ * POST /api/v2/me/sign-ins (scope `write`): tell accounts the DID's account signed in on a
+ * browser, so it can email a notice for a new one. The body is the session route's
+ * (MeSignInRequest), `{ deviceKey, language? }` and nothing else: `deviceKey` is base64url
+ * (no padding) of 16 to 48 random bytes the app keeps for this browser, and `language`
+ * ("en", "es" or "ja") is the notice's. Either one malformed is UsageError
+ * `device_key_invalid` or `language_invalid`, with nothing sent. Resolves on 204, whether
+ * or not a notice goes out. A DID no account has is AccountsError 404 `not_found`; other
+ * failures are AccountsError with the server's code.
  */
-export async function recordSignIn(cfg: SdkConfig, args: { session: Session; deviceKey: string }): Promise<void> {
-  const { session, deviceKey } = args;
+export async function recordSignIn(cfg: SdkConfig, args: { session: Session } & MeSignInRequest): Promise<void> {
+  const { session, deviceKey, language } = args;
   requireScopes(session, ["write"], "recording a sign-in");
-  decodeDidKey(deviceKey);
+  if (typeof deviceKey !== "string" || !DEVICE_KEY_RE.test(deviceKey)) {
+    throw new UsageError("device_key_invalid", "deviceKey must be base64url (no padding) of 16 to 48 bytes");
+  }
+  if (language !== undefined && !LANGUAGES.includes(language)) {
+    throw new UsageError("language_invalid", `language must be one of ${LANGUAGES.join(", ")}`);
+  }
+  const body: MeSignInRequest = { deviceKey, ...(language !== undefined ? { language } : {}) };
   const res = await authedFetch(cfg, session)(`${accountsBase(cfg)}/me/sign-ins`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ deviceKey }),
+    body: JSON.stringify(body),
   });
   if (!res.ok) throw await AccountsError.fromResponse(res);
 }

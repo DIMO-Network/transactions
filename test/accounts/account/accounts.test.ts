@@ -504,13 +504,16 @@ describe("getMe", () => {
 });
 
 describe("recordSignIn", () => {
-  it("POSTs { deviceKey } to /api/v2/me/sign-ins and resolves on 202", async () => {
-    const key = await WebCryptoP256Signer.generate();
-    const { cfg, sent } = setup(async () => new Response(null, { status: 202 }));
+  // accounts src/app/api/v2/me/sign-ins/route.ts (204, 404 for a DID no account has) and
+  // src/models/v2/validations.ts (MeSignInSchema = SignInNoticeRequestSchema.strict()).
+  const DEVICE_KEY = Buffer.from(new Uint8Array(32).fill(7)).toString("base64url");
+
+  it("POSTs exactly { deviceKey } to /api/v2/me/sign-ins and resolves on 204", async () => {
+    const { cfg, sent } = setup(async () => new Response(null, { status: 204 }));
     await expect(
       recordSignIn(cfg, {
         session: await session(["write"]),
-        deviceKey: key.didKey,
+        deviceKey: DEVICE_KEY,
       })
     ).resolves.toBeUndefined();
     const [req] = sent();
@@ -518,43 +521,81 @@ describe("recordSignIn", () => {
     expect(req!.method).toBe("POST");
     expect(req!.headers.get("authorization")).toBe("DPoP tok");
     expect(req!.headers.get("content-type")).toBe("application/json");
-    // P4 Task 7 contract: body { deviceKey }
-    expect(Object.keys(req!.body)).toEqual(["deviceKey"]);
-    expect(req!.body.deviceKey).toBe(key.didKey);
+    expect(req!.body).toEqual({ deviceKey: DEVICE_KEY });
+  });
+
+  it.each(["en", "es", "ja"] as const)("sends language %s when given", async (language) => {
+    const { cfg, sent } = setup(async () => new Response(null, { status: 204 }));
+    await recordSignIn(cfg, { session: await session(["write"]), deviceKey: DEVICE_KEY, language });
+    expect(sent()[0]!.body).toEqual({ deviceKey: DEVICE_KEY, language });
+  });
+
+  it("sends nothing but deviceKey and language (the body is strict)", async () => {
+    const { cfg, sent } = setup(async () => new Response(null, { status: 204 }));
+    const args = { session: await session(["write"]), deviceKey: DEVICE_KEY, extra: "x" };
+    await recordSignIn(cfg, args);
+    expect(sent()[0]!.body).toEqual({ deviceKey: DEVICE_KEY });
+  });
+
+  it.each([
+    ["16 bytes (22 characters)", "A".repeat(22)],
+    ["48 bytes (64 characters)", "_-".repeat(32)],
+  ])("takes a deviceKey of %s", async (_n, deviceKey) => {
+    const { cfg } = setup(async () => new Response(null, { status: 204 }));
+    await expect(recordSignIn(cfg, { session: await session(["write"]), deviceKey })).resolves.toBeUndefined();
+  });
+
+  it.each([
+    ["a did:key", "did:key:zDnaerDaTF5BXEavCrfRZEk316dpbLsfPDZ3WJ5hRTPFU2169"],
+    ["15 bytes (21 characters)", "A".repeat(21)],
+    ["more than 48 bytes (65 characters)", "A".repeat(65)],
+    ["padded base64", "A".repeat(22) + "=="],
+    ["standard base64", "+/" + "A".repeat(22)],
+    ["empty", ""],
+  ])("refuses a deviceKey that is %s before any request", async (_n, deviceKey) => {
+    const { cfg, fetchImpl } = setup(async () => new Response(null, { status: 204 }));
+    await expect(recordSignIn(cfg, { session: await session(["write"]), deviceKey })).rejects.toMatchObject({
+      name: "UsageError",
+      code: "device_key_invalid",
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("refuses a language accounts does not take, before any request", async () => {
+    const { cfg, fetchImpl } = setup(async () => new Response(null, { status: 204 }));
+    await expect(
+      recordSignIn(cfg, {
+        session: await session(["write"]),
+        deviceKey: DEVICE_KEY,
+        language: "fr" as "en",
+      })
+    ).rejects.toMatchObject({ name: "UsageError", code: "language_invalid" });
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it("fails fast without the write scope", async () => {
-    const key = await WebCryptoP256Signer.generate();
-    const { cfg, fetchImpl } = setup(async () => new Response(null, { status: 202 }));
+    const { cfg, fetchImpl } = setup(async () => new Response(null, { status: 204 }));
     await expect(
       recordSignIn(cfg, {
         session: await session(["read"]),
-        deviceKey: key.didKey,
+        deviceKey: DEVICE_KEY,
       })
     ).rejects.toMatchObject({ name: "UsageError", code: "scope_missing" });
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
-  it("rejects a deviceKey that is not a did:key before any request", async () => {
-    const { cfg, fetchImpl } = setup(async () => new Response(null, { status: 202 }));
+  it.each([
+    [404, "not_found"],
+    [400, "bad_request"],
+    [429, "rate_limited"],
+  ])("maps a %s to AccountsError %s", async (status, code) => {
+    const { cfg } = setup(async () => json(errBody(code), status));
     await expect(
       recordSignIn(cfg, {
         session: await session(["write"]),
-        deviceKey: "not-a-did-key",
+        deviceKey: DEVICE_KEY,
       })
-    ).rejects.toBeInstanceOf(Error);
-    expect(fetchImpl).not.toHaveBeenCalled();
-  });
-
-  it("maps 404 and other failures to AccountsError", async () => {
-    const key = await WebCryptoP256Signer.generate();
-    const { cfg } = setup(async () => json(errBody("not_found"), 404));
-    await expect(
-      recordSignIn(cfg, {
-        session: await session(["write"]),
-        deviceKey: key.didKey,
-      })
-    ).rejects.toMatchObject({ name: "AccountsError", code: "not_found" });
+    ).rejects.toMatchObject({ name: "AccountsError", code, status });
   });
 });
 
