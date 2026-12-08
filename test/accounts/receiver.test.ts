@@ -142,8 +142,10 @@ describe.each(modes)("fetch is called unbound via %s", (_mode, mk) => {
       getWalletAccounts: async () => ({
         accounts: [{ addressFormat: "ADDRESS_FORMAT_ETHEREUM", address: ethAddressFromDidKey(k1Signer().didKey) }],
       }),
-      deleteSubOrganization: async () => ({
-        activity: { id: "a", status: "ACTIVITY_STATUS_COMPLETED", result: {} },
+      stampDeleteSubOrganization: async (input: unknown) => ({
+        url: "https://api.turnkey.com/public/v1/submit/delete_sub_organization",
+        body: JSON.stringify(input),
+        stamp: { stampHeaderName: "X-Stamp", stampHeaderValue: "stamp" },
       }),
     } as unknown as TurnkeyClient;
     const done = await deleteAccount(mk(strict), {
@@ -153,6 +155,6 @@ describe.each(modes)("fetch is called unbound via %s", (_mode, mk) => {
       subOrganizationId: "sub",
       deleteWithoutExport: true,
     });
-    expect(done.stepsDone).toEqual(["accounts", "turnkey", "tombstone"]);
+    expect(done.stepsDone).toEqual(["accounts", "tombstone"]);
   });
 });

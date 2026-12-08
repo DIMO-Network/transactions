@@ -14,8 +14,8 @@ const partnerLookup = async (ctx: Ctx, email: string): Promise<number> => {
 
 /**
  * E11. Delete.
- * Passes when: after DELETE /me, then deleting the sub-org, then the tombstone, the
- * directory answers 410, GET /accounts/by-wallet/{address} returns 404, and a partner
+ * Passes when: after DELETE /me (carrying the user-stamped sub-org deletion, which accounts
+ * forwards to Turnkey) and then the tombstone, the directory answers 410, GET /accounts/by-wallet/{address} returns 404, and a partner
  * GET /partner/accounts?email= returns 404.
  */
 export const e11: Scenario = {

@@ -1,5 +1,5 @@
-import { type TurnkeyClient, TurnkeyRequestError } from "@turnkey/http";
-import { describe, expect, expectTypeOf, it, vi } from "vitest";
+import { TurnkeyClient } from "@turnkey/http";
+import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 
 import {
   deleteAccount,
@@ -8,6 +8,7 @@ import {
   type PendingDeletion,
   resumeDelete,
 } from "../../../src/accounts/account/delete.js";
+import type { StampedRequest } from "../../../src/accounts/account/session-account.js";
 import { generateDpopKey } from "../../../src/accounts/auth/dpop.js";
 import type { Session } from "../../../src/accounts/auth/signin.js";
 import {
@@ -30,19 +31,32 @@ import {
 } from "../../../src/accounts/errors.js";
 import { cfgFor, FakeDirectory, type Handler, json, k1Signer, router } from "../helpers.js";
 
+afterEach(() => vi.unstubAllGlobals());
+
 const ACCOUNTS = "https://accounts.test";
+const TURNKEY = "https://api.turnkey.test";
+const DELETE_PATH = "/public/v1/submit/delete_sub_organization";
 const SUB = "sub-org-1";
 const OTHER_SUB = "org-root-sub-org";
 const OTHER_WALLET = toChecksumAddress("0x" + "cd".repeat(20));
-const completed = async () => ({
-  activity: { id: "a", status: "ACTIVITY_STATUS_COMPLETED", result: {} },
-});
+
+interface DeleteActivity {
+  type: string;
+  timestampMs: string;
+  organizationId: string;
+  parameters: { deleteWithoutExport: boolean };
+}
+
+const withRetryAfter = (res: Response, seconds: string): Response => {
+  res.headers.set("retry-after", seconds);
+  return res;
+};
 
 async function setup(
   opts: {
     scopes?: string[];
-    tkFails?: boolean;
     accounts?: Handler;
+    clockOffsetMs?: number;
   } = {}
 ) {
   const order: string[] = [];
@@ -70,10 +84,16 @@ async function setup(
     accountsUrl: ACCOUNTS + "/",
     fetchImpl: fetchImpl as unknown as typeof fetch,
   });
-  const deleteSubOrganization = vi.fn(async () => {
-    order.push("turnkey");
-    if (opts.tkFails) throw new Error("turnkey down");
-    return completed();
+  // The user's stamper: each stamp is distinct, so a re-stamp is visible.
+  let stamps = 0;
+  const stampDeleteSubOrganization = vi.fn(async (input: DeleteActivity) => {
+    order.push("stamp");
+    stamps++;
+    return {
+      url: TURNKEY + DELETE_PATH,
+      body: JSON.stringify(input),
+      stamp: { stampHeaderName: "X-Stamp-Webauthn", stampHeaderValue: `user-stamp-${stamps}` },
+    };
   });
   // SUB holds the wallet; OTHER_SUB (say, an org root the same stamper can reach) does not.
   const walletAccounts: Record<string, { addressFormat: string; address: string; path: string }[]> = {
@@ -90,13 +110,14 @@ async function setup(
     order.push("wallets");
     return { accounts: walletAccounts[organizationId] ?? [] };
   });
-  const turnkey = { deleteSubOrganization, getWalletAccounts } as unknown as TurnkeyClient;
+  const turnkey = { stampDeleteSubOrganization, getWalletAccounts } as unknown as TurnkeyClient;
   const session: Session = {
     did,
     token: "tok",
     expiresAt: new Date(Date.now() + 60_000),
     dpopKey: await generateDpopKey(),
     scopes: opts.scopes ?? ["read", "approve"],
+    ...(opts.clockOffsetMs !== undefined ? { clockOffsetMs: opts.clockOffsetMs } : {}),
   };
   const args = (deleteWithoutExport = false) =>
     [
@@ -110,6 +131,14 @@ async function setup(
       },
     ] as const;
   const tombstoned = () => dir.head(did).operation.type === "plc_tombstone";
+  /** The signed request each DELETE /me carried, in order. */
+  const sentDeletions = (): StampedRequest[] =>
+    accounts.mock.calls.map(([, init]) => {
+      const body = JSON.parse(init.body as string) as Record<string, unknown>;
+      expect(Object.keys(body)).toEqual(["signedDeleteSubOrganizationRequest"]);
+      return body.signedDeleteSubOrganizationRequest as StampedRequest;
+    });
+  const activity = (signed: StampedRequest): DeleteActivity => JSON.parse(signed.body) as DeleteActivity;
   return {
     order,
     dir,
@@ -120,24 +149,47 @@ async function setup(
     fetchImpl,
     cfg,
     turnkey,
-    deleteSubOrganization,
+    stampDeleteSubOrganization,
     getWalletAccounts,
     session,
     args,
     tombstoned,
+    sentDeletions,
+    activity,
   };
 }
 
 type S = Awaited<ReturnType<typeof setup>>;
 
-async function pendingAfterTkFailure(s: S): Promise<PendingDeletion> {
+/** A deletion stopped at DELETE /me (accounts offline): stepsDone [], then accounts answers 204. */
+async function pendingBeforeAccounts(s: S): Promise<PendingDeletion> {
+  s.accounts.mockImplementation(async () => {
+    throw new TypeError("offline");
+  });
   const err = await deleteAccount(...s.args()).catch((e: unknown) => e);
   expect(err).toBeInstanceOf(DeleteIncompleteError);
-  s.deleteSubOrganization.mockImplementation(async () => {
-    s.order.push("turnkey");
-    return completed();
-  });
-  return (err as DeleteIncompleteError).pending;
+  const pending = (err as DeleteIncompleteError).pending;
+  expect(pending.stepsDone).toEqual([]);
+  s.accounts.mockReset();
+  s.accounts.mockImplementation(async () => new Response(null, { status: 204 }));
+  s.order.length = 0;
+  return pending;
+}
+
+/** A deletion stopped at the tombstone (the directory down): stepsDone ["accounts"]. */
+async function pendingAfterAccounts(s: S): Promise<PendingDeletion> {
+  s.dir.beforeSubmit = () => json({ error: "bad gateway" }, 502);
+  const err = await deleteAccount(...s.args()).catch((e: unknown) => e);
+  expect(err).toBeInstanceOf(DeleteIncompleteError);
+  const pending = (err as DeleteIncompleteError).pending;
+  expect(pending.stepsDone).toEqual(["accounts"]);
+  s.dir.beforeSubmit = undefined;
+  s.dir.submitted.length = 0;
+  s.order.length = 0;
+  s.accounts.mockClear();
+  s.stampDeleteSubOrganization.mockClear();
+  s.wallet.sign.mockClear();
+  return pending;
 }
 
 /** Another writer moves the head (an alias change signed by the wallet). */
@@ -147,27 +199,94 @@ const moveHead = (s: S) =>
   );
 
 describe("deleteAccount", () => {
-  it("order: head, sub-org holds the wallet, sign tombstone, DELETE /me, re-check head, Turnkey delete, submit tombstone", async () => {
+  it("order: head, sub-org holds the wallet, sign tombstone, re-check head, stamp, DELETE /me, submit tombstone", async () => {
     const s = await setup();
     const prev = s.dir.head(s.did).cid;
     const res = await deleteAccount(...s.args());
-    expect(s.order).toEqual(["audit", "wallets", "sign", "accounts", "audit", "turnkey", "submit"]);
+    expect(s.order).toEqual(["audit", "wallets", "sign", "audit", "stamp", "accounts", "submit"]);
     expect(s.getWalletAccounts).toHaveBeenCalledWith({
       organizationId: SUB,
       paginationOptions: { limit: "100" },
     });
-    expect(res.walletAddress).toBe(ethAddressFromDidKey(s.wallet.didKey));
     expect(s.wallet.sign).toHaveBeenCalledTimes(1);
-    const [url, init] = s.accounts.mock.calls[0]!;
-    expect(url).toBe(`${ACCOUNTS}/api/v2/me`);
-    expect(init.method).toBe("DELETE");
-    expect(new Headers(init.headers).get("Authorization")).toBe("DPoP tok");
     const op = s.dir.submitted[0]!;
     expect(op.prev).toBe(prev);
     const { sig, ...unsigned } = op;
     expect(verifyOpSignature(encodeSigningPayload(unsigned), sig, s.wallet.didKey)).toBe(true);
-    expect(res.stepsDone).toEqual(["accounts", "turnkey", "tombstone"]);
-    expect(res.signedTombstone).toEqual(op);
+    expect(res).toEqual({
+      did: s.did,
+      subOrganizationId: SUB,
+      signedTombstone: op,
+      prevCid: prev,
+      stepsDone: ["accounts", "tombstone"],
+      deleteWithoutExport: false,
+    });
+    expect(s.tombstoned()).toBe(true);
+  });
+
+  it("DELETE /me carries the user-stamped DELETE_SUB_ORGANIZATION for the sub-org, as accounts' contract has it", async () => {
+    const s = await setup();
+    const before = Date.now();
+    await deleteAccount(...s.args());
+    expect(s.stampDeleteSubOrganization).toHaveBeenCalledTimes(1);
+    const [url, init] = s.accounts.mock.calls[0]!;
+    expect(url).toBe(`${ACCOUNTS}/api/v2/me`);
+    expect(init.method).toBe("DELETE");
+    const headers = new Headers(init.headers);
+    expect(headers.get("Authorization")).toBe("DPoP tok");
+    expect(headers.get("DPoP")).toBeTruthy();
+    expect(headers.get("content-type")).toBe("application/json");
+    const [signed] = s.sentDeletions();
+    expect(signed).toEqual({
+      url: TURNKEY + DELETE_PATH,
+      body: signed!.body,
+      stamp: { stampHeaderName: "X-Stamp-Webauthn", stampHeaderValue: "user-stamp-1" },
+    });
+    const activity = s.activity(signed!);
+    expect(Object.keys(activity)).toEqual(["type", "timestampMs", "organizationId", "parameters"]);
+    expect(activity).toMatchObject({
+      type: "ACTIVITY_TYPE_DELETE_SUB_ORGANIZATION",
+      organizationId: SUB,
+      parameters: { deleteWithoutExport: false },
+    });
+    expect(activity.timestampMs).toMatch(/^\d+$/);
+    expect(Number(activity.timestampMs)).toBeGreaterThanOrEqual(before);
+    expect(Number(activity.timestampMs)).toBeLessThanOrEqual(Date.now());
+  });
+
+  it("timestampMs is on dauth's clock (session.clockOffsetMs), as accounts holds it to its own within an hour", async () => {
+    const offset = 50 * 60_000;
+    const s = await setup({ clockOffsetMs: offset });
+    const before = Date.now();
+    await deleteAccount(...s.args());
+    const ts = Number(s.activity(s.sentDeletions()[0]!).timestampMs);
+    expect(ts).toBeGreaterThanOrEqual(before + offset);
+    expect(ts).toBeLessThanOrEqual(Date.now() + offset);
+  });
+
+  it("with a real TurnkeyClient: stamped through @turnkey/http's stamp-only path, never sent to Turnkey", async () => {
+    const s = await setup();
+    const turnkeyFetch = vi.fn(async () => {
+      throw new Error("the SDK must not call Turnkey for the deletion");
+    });
+    vi.stubGlobal("fetch", turnkeyFetch);
+    const stamper = { stamp: vi.fn(async () => ({ stampHeaderName: "X-Stamp", stampHeaderValue: "api-key-stamp" })) };
+    const client = new TurnkeyClient({ baseUrl: TURNKEY }, stamper);
+    client.getWalletAccounts = s.turnkey.getWalletAccounts;
+    const [cfg, opts] = s.args(true);
+    await deleteAccount(cfg, { ...opts, turnkeyWithUserStamper: client });
+    const [signed] = s.sentDeletions();
+    expect(signed!.url).toBe(TURNKEY + DELETE_PATH);
+    expect(signed!.stamp).toEqual({ stampHeaderName: "X-Stamp", stampHeaderValue: "api-key-stamp" });
+    // What the stamper signed is the body accounts forwards, in JSON.stringify form.
+    expect(stamper.stamp).toHaveBeenCalledWith(signed!.body);
+    expect(JSON.stringify(JSON.parse(signed!.body))).toBe(signed!.body);
+    expect(s.activity(signed!)).toMatchObject({
+      type: "ACTIVITY_TYPE_DELETE_SUB_ORGANIZATION",
+      organizationId: SUB,
+      parameters: { deleteWithoutExport: true },
+    });
+    expect(turnkeyFetch).not.toHaveBeenCalled();
     expect(s.tombstoned()).toBe(true);
   });
 
@@ -188,58 +307,7 @@ describe("deleteAccount", () => {
     expect(s.wallet.sign).not.toHaveBeenCalled();
   });
 
-  it("if Turnkey delete fails, the signed tombstone is returned for resumeDelete", async () => {
-    const s = await setup({ tkFails: true });
-    const prev = s.dir.head(s.did).cid;
-    const err = await deleteAccount(...s.args()).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(DeleteIncompleteError);
-    const pending = (err as DeleteIncompleteError).pending;
-    expect(pending.stepsDone).toEqual(["accounts"]);
-    expect(pending.did).toBe(s.did);
-    expect(pending.subOrganizationId).toBe(SUB);
-    expect(pending.prevCid).toBe(prev);
-    expect(pending.signedTombstone.prev).toBe(prev);
-    expect(s.dir.submitted).toHaveLength(0);
-    expect(JSON.parse(JSON.stringify(pending))).toEqual(pending);
-  });
-
-  it("a 4xx from DELETE /me (other than 404) is an AccountsError; Turnkey and the directory are untouched", async () => {
-    const s = await setup({
-      accounts: async () => json({ error: { code: "forbidden", message: "no" } }, 403),
-    });
-    const e = await deleteAccount(...s.args()).catch((x: unknown) => x);
-    expect(e).toBeInstanceOf(AccountsError);
-    expect(e).toMatchObject({ code: "forbidden", status: 403 });
-    expect(s.deleteSubOrganization).not.toHaveBeenCalled();
-    expect(s.dir.submitted).toHaveLength(0);
-  });
-
-  it("404 from DELETE /me counts as done (accounts already forgot the DID)", async () => {
-    const s = await setup({
-      accounts: async () => json({ error: { code: "not_found", message: "no user" } }, 404),
-    });
-    const res = await deleteAccount(...s.args());
-    expect(res.stepsDone).toEqual(["accounts", "turnkey", "tombstone"]);
-    expect(s.tombstoned()).toBe(true);
-  });
-
-  it.each([
-    ["a framework 404 (no body)", () => new Response("Not Found", { status: 404 })],
-    ["a 404 with another error code", () => json({ error: { code: "route_missing", message: "x" } }, 404)],
-    ["a 404 with a bare JSON body", () => json({ message: "nope" }, 404)],
-  ])(
-    "%s at DELETE /me is not 'done': DeleteIncompleteError with stepsDone [], nothing destroyed",
-    async (_n, respond) => {
-      const s = await setup({ accounts: async () => respond() });
-      const err = await deleteAccount(...s.args()).catch((e: unknown) => e);
-      expect(err).toBeInstanceOf(DeleteIncompleteError);
-      expect((err as DeleteIncompleteError).pending.stepsDone).toEqual([]);
-      expect(s.deleteSubOrganization).not.toHaveBeenCalled();
-      expect(s.dir.submitted).toHaveLength(0);
-    }
-  );
-
-  it("refuses to destroy the wallet when the signed tombstone does not verify", async () => {
+  it("refuses to send the deletion when the signed tombstone does not verify", async () => {
     const s = await setup();
     // Signs a different payload: a well-formed signature that is wrong for the tombstone.
     const realSign = s.wallet.sign.getMockImplementation()!;
@@ -247,38 +315,34 @@ describe("deleteAccount", () => {
     const err = await deleteAccount(...s.args()).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(DeleteIncompleteError);
     expect((err as DeleteIncompleteError).code).toBe("tombstone_signature_invalid");
-    // Caught right after signing: accounts was never contacted.
     expect((err as DeleteIncompleteError).pending.stepsDone).toEqual([]);
+    expect(s.stampDeleteSubOrganization).not.toHaveBeenCalled();
     expect(s.accounts).not.toHaveBeenCalled();
-    expect(s.deleteSubOrganization).not.toHaveBeenCalled();
     expect(s.dir.submitted).toHaveLength(0);
   });
 
-  it("finish(): the head already being our tombstone still verifies it against the earlier entry", async () => {
-    const s = await setup({ tkFails: true });
-    const pending = await pendingAfterTkFailure(s);
-    // The tombstone lands (lost response), then resume runs.
-    s.dir.apply(s.did, pending.signedTombstone);
-    s.deleteSubOrganization.mockClear();
-    const done = await resumeDelete(s.cfg, pending, {
-      turnkeyWithUserStamper: s.turnkey,
+  it("head moved while the wallet signed: typed error before anything is stamped or deleted; deleteAccount again completes", async () => {
+    const s = await setup();
+    const realSign = s.wallet.sign.getMockImplementation()!;
+    s.wallet.sign.mockImplementationOnce(async (p: Uint8Array) => {
+      const sig = await realSign(p);
+      await moveHead(s);
+      return sig;
     });
-    expect(s.deleteSubOrganization).toHaveBeenCalledTimes(1);
-    expect(done.stepsDone).toEqual(["accounts", "turnkey", "tombstone"]);
-  });
+    const err = await deleteAccount(...s.args()).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(DeleteHeadMovedError);
+    expect(err).toBeInstanceOf(DeleteIncompleteError);
+    expect((err as DeleteHeadMovedError).code).toBe("delete_head_moved");
+    expect((err as DeleteHeadMovedError).pending.stepsDone).toEqual([]);
+    expect(s.stampDeleteSubOrganization).not.toHaveBeenCalled();
+    expect(s.accounts).not.toHaveBeenCalled();
+    expect(s.dir.submitted).toHaveLength(0);
 
-  it("resumeDelete refuses a tampered stored tombstone before Turnkey", async () => {
-    const s = await setup({ tkFails: true });
-    const pending = await pendingAfterTkFailure(s);
-    s.deleteSubOrganization.mockClear();
-    const bad = {
-      ...pending,
-      signedTombstone: { ...pending.signedTombstone, sig: "AAAA" },
-    };
-    await expect(resumeDelete(s.cfg, bad, { turnkeyWithUserStamper: s.turnkey })).rejects.toMatchObject({
-      code: "tombstone_signature_invalid",
-    });
-    expect(s.deleteSubOrganization).not.toHaveBeenCalled();
+    const done = await deleteAccount(...s.args());
+    expect(done.prevCid).not.toBe((err as DeleteHeadMovedError).pending.prevCid);
+    expect(done.stepsDone).toEqual(["accounts", "tombstone"]);
+    expect(s.accounts).toHaveBeenCalledTimes(1);
+    expect(s.tombstoned()).toBe(true);
   });
 
   it.each([
@@ -288,260 +352,329 @@ describe("deleteAccount", () => {
         throw new TypeError("fetch failed");
       },
       NetworkError,
+      undefined,
     ],
-    ["a 503", async () => json({ error: { code: "down", message: "x" } }, 503), AccountsError],
-  ] as const)("%s at DELETE /me leaves a resumable pending with stepsDone []", async (_n, accounts, causeType) => {
-    const s = await setup({ accounts });
+    [
+      "503 unavailable (Turnkey did not complete it)",
+      async () => withRetryAfter(json({ error: { code: "unavailable", message: "try again shortly" } }, 503), "5"),
+      AccountsError,
+      5,
+    ],
+    [
+      "a 500 without Retry-After",
+      async () => json({ error: { code: "internal", message: "x" } }, 500),
+      AccountsError,
+      undefined,
+    ],
+    [
+      "429 rate_limited",
+      async () => withRetryAfter(json({ error: { code: "rate_limited", message: "slow down" } }, 429), "30"),
+      AccountsError,
+      30,
+    ],
+    [
+      "409 conflict 'org creation in progress' with Retry-After",
+      async () =>
+        withRetryAfter(json({ error: { code: "conflict", message: "org creation in progress" } }, 409), "180"),
+      AccountsError,
+      180,
+    ],
+  ] as const)(
+    "%s at DELETE /me: a resumable DeleteIncompleteError with stepsDone [] that keeps the tombstone",
+    async (_n, accounts, causeType, retryAfter) => {
+      const s = await setup({ accounts });
+      const err = await deleteAccount(...s.args()).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(DeleteIncompleteError);
+      expect(err).not.toBeInstanceOf(DeleteHeadMovedError);
+      const incomplete = err as DeleteIncompleteError;
+      expect(incomplete.code).toBe("delete_incomplete");
+      expect(incomplete.cause).toBeInstanceOf(causeType);
+      expect(incomplete.retryAfterSeconds).toBe(retryAfter);
+      const pending = incomplete.pending;
+      expect(pending.stepsDone).toEqual([]);
+      expect(pending.signedTombstone.type).toBe("plc_tombstone");
+      expect(JSON.parse(JSON.stringify(pending))).toEqual(pending);
+      // The stamp is not kept: resumeDelete stamps a fresh one.
+      expect(JSON.stringify(pending)).not.toContain("user-stamp");
+      expect(s.dir.submitted).toHaveLength(0);
+
+      // resume needs a session and the stamper for DELETE /me ...
+      for (const opts of [{ turnkeyWithUserStamper: s.turnkey }, { session: s.session }]) {
+        const missing = await resumeDelete(s.cfg, pending, opts).catch((e: unknown) => e);
+        expect(missing).toBeInstanceOf(UsageError);
+        expect((missing as UsageError).code).toBe("session_required");
+      }
+      // ... and with both, re-stamps, resends and finishes without signing again.
+      s.accounts.mockImplementation(async () => new Response(null, { status: 204 }));
+      s.wallet.sign.mockClear();
+      const done = await resumeDelete(s.cfg, pending, {
+        turnkeyWithUserStamper: s.turnkey,
+        session: s.session,
+      });
+      expect(done.stepsDone).toEqual(["accounts", "tombstone"]);
+      expect(s.wallet.sign).not.toHaveBeenCalled();
+      expect(s.stampDeleteSubOrganization).toHaveBeenCalledTimes(2);
+      const sent = s.sentDeletions();
+      expect(sent.at(-1)!.stamp.stampHeaderValue).toBe("user-stamp-2");
+      expect(s.tombstoned()).toBe(true);
+    }
+  );
+
+  it("a failed or cancelled stamp is resumable, with nothing sent", async () => {
+    const s = await setup();
+    s.stampDeleteSubOrganization.mockImplementationOnce(async () => {
+      throw new Error("NotAllowedError: the user cancelled the passkey prompt");
+    });
     const err = await deleteAccount(...s.args()).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(DeleteIncompleteError);
-    const pending = (err as DeleteIncompleteError).pending;
-    expect(pending.stepsDone).toEqual([]);
-    expect(pending.signedTombstone.type).toBe("plc_tombstone");
-    expect((err as Error).cause).toBeInstanceOf(causeType);
-    expect(s.deleteSubOrganization).not.toHaveBeenCalled();
-    expect(s.dir.submitted).toHaveLength(0);
-
-    // resume needs a session for step 2 ...
-    const noSession = await resumeDelete(s.cfg, pending, {
-      turnkeyWithUserStamper: s.turnkey,
-    }).catch((e: unknown) => e);
-    expect(noSession).toBeInstanceOf(UsageError);
-    expect((noSession as UsageError).code).toBe("session_required");
-    // ... and with one, finishes without signing again.
-    s.accounts.mockImplementation(async () => new Response(null, { status: 204 }));
-    s.wallet.sign.mockClear();
-    const done = await resumeDelete(s.cfg, pending, {
+    expect((err as DeleteIncompleteError).pending.stepsDone).toEqual([]);
+    expect(s.accounts).not.toHaveBeenCalled();
+    const done = await resumeDelete(s.cfg, (err as DeleteIncompleteError).pending, {
       turnkeyWithUserStamper: s.turnkey,
       session: s.session,
     });
-    expect(done.stepsDone).toEqual(["accounts", "turnkey", "tombstone"]);
+    expect(done.stepsDone).toEqual(["accounts", "tombstone"]);
+  });
+
+  it.each([
+    [
+      "400 invalid signed request",
+      () => json({ error: { code: "bad_request", message: "invalid signed request" } }, 400),
+    ],
+    [
+      "400 malformed body",
+      () =>
+        json({ error: { code: "bad_request", message: "invalid request: signedDeleteSubOrganizationRequest" } }, 400),
+    ],
+    [
+      "400 Turnkey refused",
+      () => json({ error: { code: "bad_request", message: "Could not delete the account" } }, 400),
+    ],
+    ["401", () => json({ error: { code: "unauthenticated", message: "bad proof" } }, 401)],
+    ["a 409 without Retry-After", () => json({ error: { code: "conflict", message: "busy" } }, 409)],
+    ["a framework 404", () => new Response("Not Found", { status: 404 })],
+    ["a 404 not_found envelope", () => json({ error: { code: "not_found", message: "no user" } }, 404)],
+  ])("%s at DELETE /me is a final AccountsError; the directory is untouched", async (_n, respond) => {
+    const s = await setup({ accounts: async () => respond() });
+    const e = await deleteAccount(...s.args()).catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(AccountsError);
+    expect(e).not.toBeInstanceOf(DeleteIncompleteError);
+    expect(s.dir.submitted).toHaveLength(0);
+    expect(s.tombstoned()).toBe(false);
+  });
+
+  it("a failed tombstone submit after the 204 is resumable from stepsDone ['accounts']", async () => {
+    const s = await setup();
+    const prev = s.dir.head(s.did).cid;
+    const pending = await pendingAfterAccounts(s);
+    expect(pending.did).toBe(s.did);
+    expect(pending.subOrganizationId).toBe(SUB);
+    expect(pending.prevCid).toBe(prev);
+    expect(pending.signedTombstone.prev).toBe(prev);
+    expect(JSON.parse(JSON.stringify(pending))).toEqual(pending);
+  });
+});
+
+describe("resumeDelete", () => {
+  it("from stepsDone ['accounts']: submits the tombstone only, with no session, stamper, accounts or Turnkey", async () => {
+    const s = await setup();
+    const pending = await pendingAfterAccounts(s);
+    const done = await resumeDelete(s.cfg, pending, {});
+    expect(s.order).toEqual(["submit"]);
+    expect(s.accounts).not.toHaveBeenCalled();
+    expect(s.stampDeleteSubOrganization).not.toHaveBeenCalled();
     expect(s.wallet.sign).not.toHaveBeenCalled();
+    expect(s.dir.submitted).toEqual([pending.signedTombstone]);
+    expect(done.stepsDone).toEqual(["accounts", "tombstone"]);
+  });
+
+  it("from stepsDone []: re-reads the head, stamps afresh, then DELETE /me and the tombstone", async () => {
+    const s = await setup();
+    const pending = await pendingBeforeAccounts(s);
+    s.stampDeleteSubOrganization.mockClear();
+    const before = Date.now();
+    const done = await resumeDelete(s.cfg, pending, { turnkeyWithUserStamper: s.turnkey, session: s.session });
+    expect(s.order).toEqual(["audit", "stamp", "accounts", "submit"]);
+    expect(s.stampDeleteSubOrganization).toHaveBeenCalledTimes(1);
+    const activity = s.activity(s.sentDeletions()[0]!);
+    expect(Number(activity.timestampMs)).toBeGreaterThanOrEqual(before);
+    expect(activity).toMatchObject({ organizationId: SUB, parameters: { deleteWithoutExport: false } });
+    expect(done.stepsDone).toEqual(["accounts", "tombstone"]);
+  });
+
+  it("a lost 204: the retry is a 204 too (accounts finds the sub-org gone) and the deletion finishes", async () => {
+    const s = await setup();
+    let first = true;
+    s.accounts.mockImplementation(async () => {
+      if (first) {
+        first = false;
+        throw new TypeError("connection reset after accounts answered");
+      }
+      return new Response(null, { status: 204 });
+    });
+    const err = (await deleteAccount(...s.args()).catch((e: unknown) => e)) as DeleteIncompleteError;
+    expect(err.cause).toBeInstanceOf(NetworkError);
+    const done = await resumeDelete(s.cfg, err.pending, { turnkeyWithUserStamper: s.turnkey, session: s.session });
+    expect(done.stepsDone).toEqual(["accounts", "tombstone"]);
     expect(s.tombstoned()).toBe(true);
   });
 
-  it("resume from stepsDone [] refuses a session for another DID", async () => {
-    const s = await setup({
-      accounts: async () => {
-        throw new TypeError("offline");
-      },
-    });
-    const pending = ((await deleteAccount(...s.args()).catch((e: unknown) => e)) as DeleteIncompleteError).pending;
+  it("refuses a session for another DID", async () => {
+    const s = await setup();
+    const pending = await pendingBeforeAccounts(s);
     await expect(
       resumeDelete(s.cfg, pending, {
         turnkeyWithUserStamper: s.turnkey,
         session: { ...s.session, did: "did:dimo:aaaaaaaaaaaaaaaaaaaaaaaa" },
       })
     ).rejects.toMatchObject({ code: "session_required" });
-  });
-
-  it("head moved between DELETE /me and the Turnkey delete: typed error, wallet kept, and deleteAccount again completes", async () => {
-    const s = await setup();
-    let first = true;
-    s.accounts.mockImplementation(async () => {
-      if (first) {
-        first = false;
-        await moveHead(s);
-        return new Response(null, { status: 204 });
-      }
-      return json({ error: { code: "not_found", message: "gone" } }, 404);
-    });
-    const err = await deleteAccount(...s.args()).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(DeleteHeadMovedError);
-    expect(err).toBeInstanceOf(DeleteIncompleteError);
-    expect((err as DeleteHeadMovedError).code).toBe("delete_head_moved");
-    expect((err as DeleteHeadMovedError).pending.stepsDone).toEqual(["accounts"]);
-    expect(s.deleteSubOrganization).not.toHaveBeenCalled();
-    expect(s.dir.submitted).toHaveLength(0);
-
-    const done = await deleteAccount(...s.args());
-    expect(done.prevCid).not.toBe((err as DeleteHeadMovedError).pending.prevCid);
-    expect(done.stepsDone).toEqual(["accounts", "turnkey", "tombstone"]);
-    expect(s.deleteSubOrganization).toHaveBeenCalledTimes(1);
-    expect(s.tombstoned()).toBe(true);
-  });
-});
-
-describe("resumeDelete", () => {
-  it("needs no accounts call and does not re-sign", async () => {
-    const s = await setup({ tkFails: true });
-    const pending = await pendingAfterTkFailure(s);
-    s.accounts.mockClear();
-    s.wallet.sign.mockClear();
-    const done = await resumeDelete(s.cfg, pending, {
-      turnkeyWithUserStamper: s.turnkey,
-    });
     expect(s.accounts).not.toHaveBeenCalled();
-    expect(s.wallet.sign).not.toHaveBeenCalled();
-    expect(s.dir.submitted).toEqual([pending.signedTombstone]);
-    expect(done.stepsDone).toEqual(["accounts", "turnkey", "tombstone"]);
   });
 
-  it("re-checks the head before the Turnkey delete and refuses if it moved", async () => {
-    const s = await setup({ tkFails: true });
-    const pending = await pendingAfterTkFailure(s);
-    s.deleteSubOrganization.mockClear();
+  it("refuses a session without approve", async () => {
+    const s = await setup();
+    const pending = await pendingBeforeAccounts(s);
+    await expect(
+      resumeDelete(s.cfg, pending, {
+        turnkeyWithUserStamper: s.turnkey,
+        session: { ...s.session, scopes: ["read"] },
+      })
+    ).rejects.toMatchObject({ code: "scope_missing" });
+    expect(s.accounts).not.toHaveBeenCalled();
+  });
+
+  it("refuses to resend DELETE /me once the head moved: nothing stamped, nothing deleted", async () => {
+    const s = await setup();
+    const pending = await pendingBeforeAccounts(s);
+    s.stampDeleteSubOrganization.mockClear();
     await moveHead(s);
     const err = await resumeDelete(s.cfg, pending, {
       turnkeyWithUserStamper: s.turnkey,
+      session: s.session,
     }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(DeleteHeadMovedError);
-    expect((err as DeleteHeadMovedError).pending.stepsDone).toEqual(["accounts"]);
-    expect(s.deleteSubOrganization).not.toHaveBeenCalled();
+    expect((err as DeleteHeadMovedError).pending.stepsDone).toEqual([]);
+    expect(s.stampDeleteSubOrganization).not.toHaveBeenCalled();
+    expect(s.accounts).not.toHaveBeenCalled();
   });
 
-  it("skips Turnkey when it is already done", async () => {
-    const s = await setup({ tkFails: true });
-    const pending = await pendingAfterTkFailure(s);
-    s.deleteSubOrganization.mockClear();
-    await resumeDelete(
-      s.cfg,
-      { ...pending, stepsDone: ["accounts", "turnkey"] },
-      { turnkeyWithUserStamper: s.turnkey }
-    );
-    expect(s.deleteSubOrganization).not.toHaveBeenCalled();
-    expect(s.dir.submitted).toHaveLength(1);
+  it("refuses a tampered stored tombstone before stamping or calling accounts", async () => {
+    const s = await setup();
+    const pending = await pendingBeforeAccounts(s);
+    s.stampDeleteSubOrganization.mockClear();
+    const bad = { ...pending, signedTombstone: { ...pending.signedTombstone, sig: "AAAA" } };
+    await expect(
+      resumeDelete(s.cfg, bad, { turnkeyWithUserStamper: s.turnkey, session: s.session })
+    ).rejects.toMatchObject({ code: "tombstone_signature_invalid" });
+    expect(s.stampDeleteSubOrganization).not.toHaveBeenCalled();
+    expect(s.accounts).not.toHaveBeenCalled();
+  });
+
+  it("the head already being our tombstone still lets DELETE /me go, and counts the tombstone as done", async () => {
+    const s = await setup();
+    const pending = await pendingBeforeAccounts(s);
+    s.dir.apply(s.did, pending.signedTombstone);
+    const done = await resumeDelete(s.cfg, pending, { turnkeyWithUserStamper: s.turnkey, session: s.session });
+    expect(s.accounts).toHaveBeenCalledTimes(1);
+    expect(done.stepsDone).toEqual(["accounts", "tombstone"]);
   });
 
   it("a tombstone applied by an earlier attempt whose response was lost counts as done", async () => {
-    const s = await setup({ tkFails: true });
-    const pending = await pendingAfterTkFailure(s);
+    const s = await setup();
+    const pending = await pendingAfterAccounts(s);
     s.dir.beforeSubmit = (did, op) => {
       s.dir.apply(did, op);
       return json({ error: "gateway timeout" }, 504);
     };
-    const done = await resumeDelete(s.cfg, pending, {
-      turnkeyWithUserStamper: s.turnkey,
-    });
-    expect(done.stepsDone).toEqual(["accounts", "turnkey", "tombstone"]);
+    const done = await resumeDelete(s.cfg, pending, {});
+    expect(done.stepsDone).toEqual(["accounts", "tombstone"]);
     expect(s.dir.head(s.did).cid).toBe(computeCid(pending.signedTombstone));
   });
 
   it("resubmitting an already-applied tombstone (Go answers 400 deactivated) counts as done", async () => {
-    const s = await setup({ tkFails: true });
-    const pending = await pendingAfterTkFailure(s);
+    const s = await setup();
+    const pending = await pendingAfterAccounts(s);
     s.dir.apply(s.did, pending.signedTombstone);
-    const done = await resumeDelete(
-      s.cfg,
-      { ...pending, stepsDone: ["accounts", "turnkey"] },
-      { turnkeyWithUserStamper: s.turnkey }
-    );
-    expect(done.stepsDone).toEqual(["accounts", "turnkey", "tombstone"]);
+    const done = await resumeDelete(s.cfg, pending, {});
+    expect(done.stepsDone).toEqual(["accounts", "tombstone"]);
   });
 
   it("a rejection while the head is not this tombstone stays an error (resolve's 410 is not trusted)", async () => {
-    const s = await setup({ tkFails: true });
-    const pending = await pendingAfterTkFailure(s);
+    const s = await setup();
+    const pending = await pendingAfterAccounts(s);
     s.dir.beforeSubmit = () => json({ error: "bad" }, 400);
-    const err = await resumeDelete(
-      s.cfg,
-      { ...pending, stepsDone: ["accounts", "turnkey"] },
-      { turnkeyWithUserStamper: s.turnkey }
-    ).catch((e: unknown) => e);
+    const err = await resumeDelete(s.cfg, pending, {}).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(DeleteIncompleteError);
     expect((err as DeleteIncompleteError).cause).toBeInstanceOf(DirectoryRejectedError);
+    expect((err as DeleteIncompleteError).pending.stepsDone).toEqual(["accounts"]);
     expect(s.order).not.toContain("resolve");
   });
 
-  it("a 409 at submit after the Turnkey delete surfaces DeleteHeadMovedError without re-signing", async () => {
-    const s = await setup({ tkFails: true });
-    const pending = await pendingAfterTkFailure(s);
-    s.wallet.sign.mockClear();
+  it("a 409 at submit after DELETE /me surfaces DeleteHeadMovedError without re-signing", async () => {
+    const s = await setup();
+    const pending = await pendingAfterAccounts(s);
     await moveHead(s);
-    const err = await resumeDelete(
-      s.cfg,
-      { ...pending, stepsDone: ["accounts", "turnkey"] },
-      { turnkeyWithUserStamper: s.turnkey }
-    ).catch((e: unknown) => e);
+    const err = await resumeDelete(s.cfg, pending, {}).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(DeleteHeadMovedError);
     expect((err as DeleteIncompleteError).cause).toBeInstanceOf(HeadMovedError);
+    expect((err as DeleteIncompleteError).pending.stepsDone).toEqual(["accounts"]);
     expect(s.wallet.sign).not.toHaveBeenCalled();
   });
 });
 
-describe("deleteWithoutExport and an already-deleted sub-org", () => {
-  it.each([true, false])("passes deleteWithoutExport=%s to Turnkey", async (flag) => {
+describe("deleteWithoutExport", () => {
+  it.each([true, false])("stamps deleteWithoutExport=%s into the activity and keeps it in pending", async (flag) => {
     const s = await setup();
     const res = await deleteAccount(...s.args(flag));
-    const body = (
-      s.deleteSubOrganization.mock.calls[0] as unknown as [{ parameters: { deleteWithoutExport: boolean } }]
-    )[0];
-    expect(body.parameters.deleteWithoutExport).toBe(flag);
+    expect(s.activity(s.sentDeletions()[0]!).parameters.deleteWithoutExport).toBe(flag);
     expect(res.deleteWithoutExport).toBe(flag);
   });
 
-  it("with false, a Turnkey refusal is recoverable by resumeDelete", async () => {
+  it("resumeDelete stamps the stored value", async () => {
     const s = await setup();
-    s.deleteSubOrganization.mockImplementationOnce(async () => {
-      throw new TurnkeyRequestError({
-        code: 9,
-        message: "wallets not exported",
-        details: null,
-      });
-    });
-    const err = await deleteAccount(...s.args(false)).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(DeleteIncompleteError);
-    const pending = (err as DeleteIncompleteError).pending;
-    expect(pending.stepsDone).toEqual(["accounts"]);
-    expect(pending.deleteWithoutExport).toBe(false);
-    s.accounts.mockClear();
-    const done = await resumeDelete(s.cfg, pending, {
-      turnkeyWithUserStamper: s.turnkey,
-    });
-    const body = (
-      s.deleteSubOrganization.mock.calls.at(-1) as unknown as [{ parameters: { deleteWithoutExport: boolean } }]
-    )[0];
-    expect(body.parameters.deleteWithoutExport).toBe(false);
-    expect(done.stepsDone).toEqual(["accounts", "turnkey", "tombstone"]);
-    expect(s.accounts).not.toHaveBeenCalled();
+    const pending = await pendingBeforeAccounts(s);
+    await resumeDelete(
+      s.cfg,
+      { ...pending, deleteWithoutExport: true },
+      { turnkeyWithUserStamper: s.turnkey, session: s.session }
+    );
+    expect(s.activity(s.sentDeletions().at(-1)!).parameters.deleteWithoutExport).toBe(true);
   });
 
-  it("resume treats Turnkey NOT_FOUND as step 3 done and submits the tombstone", async () => {
-    const s = await setup({ tkFails: true });
-    const pending = await pendingAfterTkFailure(s);
-    s.deleteSubOrganization.mockImplementation(async () => {
-      throw new TurnkeyRequestError({
-        code: 5,
-        message: "organization not found",
-        details: null,
-      });
+  it("with false and the wallets not exported, Turnkey's refusal (400) deletes nothing", async () => {
+    const s = await setup({
+      accounts: async () => json({ error: { code: "bad_request", message: "Could not delete the account" } }, 400),
     });
-    const done = await resumeDelete(s.cfg, pending, {
-      turnkeyWithUserStamper: s.turnkey,
-    });
-    expect(s.dir.submitted).toHaveLength(1);
-    expect(done.stepsDone).toEqual(["accounts", "turnkey", "tombstone"]);
-  });
-
-  it("resume with another Turnkey error is still incomplete", async () => {
-    const s = await setup({ tkFails: true });
-    const pending = await pendingAfterTkFailure(s);
-    s.deleteSubOrganization.mockImplementation(async () => {
-      throw new TurnkeyRequestError({
-        code: 13,
-        message: "internal",
-        details: null,
-      });
-    });
-    const err = await resumeDelete(s.cfg, pending, {
-      turnkeyWithUserStamper: s.turnkey,
-    }).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(DeleteIncompleteError);
+    const e = await deleteAccount(...s.args(false)).catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(AccountsError);
+    expect(e).toMatchObject({ code: "bad_request", status: 400 });
     expect(s.dir.submitted).toHaveLength(0);
   });
 });
 
-describe("DeleteIncompleteError.code", () => {
-  it("is a union of its literal codes, not string", () => {
+describe("DeleteIncompleteError", () => {
+  it("code is a union of its literal codes, not string", () => {
     const pending = { stepsDone: [] } as unknown as PendingDeletion;
     const e = new DeleteIncompleteError(pending, "x");
     expectTypeOf(e.code).toEqualTypeOf<"delete_incomplete" | "delete_head_moved" | "tombstone_signature_invalid">();
     expect(e.code).toBe("delete_incomplete");
     expect(new DeleteHeadMovedError(pending, "x").code).toBe("delete_head_moved");
   });
+
+  it("retryAfterSeconds comes from an AccountsError cause only", () => {
+    const pending = { stepsDone: [] } as unknown as PendingDeletion;
+    const conflict = new DeleteIncompleteError(pending, new AccountsError("conflict", 409, "m", 180));
+    expect(conflict.retryAfterSeconds).toBe(180);
+    const unavailable = new DeleteIncompleteError(pending, new AccountsError("unavailable", 503, "m"));
+    expect(unavailable.retryAfterSeconds).toBe(undefined);
+    const plain = new DeleteIncompleteError(pending, new Error("x"));
+    expect(plain.retryAfterSeconds).toBe(undefined);
+    expect(Object.keys(plain)).not.toContain("retryAfterSeconds");
+  });
 });
 
-describe("deleteAccount only deletes the sub-org that holds the wallet (R6-F3)", () => {
-  it("refuses a sub-org without the wallet before signing: nothing forgotten, nothing deleted", async () => {
+describe("deleteAccount checks the sub-org holds the wallet before signing (R6-F3)", () => {
+  it("refuses a sub-org without the wallet: nothing signed, stamped or sent", async () => {
     const s = await setup();
     const [cfg, opts] = s.args();
     const e = await deleteAccount(cfg, { ...opts, subOrganizationId: OTHER_SUB }).catch((x: unknown) => x);
@@ -549,8 +682,8 @@ describe("deleteAccount only deletes the sub-org that holds the wallet (R6-F3)",
     expect(e).toMatchObject({ code: "sub_org_mismatch" });
     expect((e as Error).message).toContain(OTHER_SUB);
     expect(s.wallet.sign).not.toHaveBeenCalled();
+    expect(s.stampDeleteSubOrganization).not.toHaveBeenCalled();
     expect(s.accounts).not.toHaveBeenCalled();
-    expect(s.deleteSubOrganization).not.toHaveBeenCalled();
     expect(s.dir.submitted).toHaveLength(0);
   });
 
@@ -571,109 +704,24 @@ describe("deleteAccount only deletes the sub-org that holds the wallet (R6-F3)",
     s.getWalletAccounts.mockImplementation((async (i: { paginationOptions?: { after?: string } }) => ({
       accounts: i.paginationOptions?.after ? [own] : filler,
     })) as never);
-    await deleteAccount(...s.args());
+    const done = await deleteAccount(...s.args());
     expect(s.getWalletAccounts).toHaveBeenCalledTimes(2);
-    expect(s.deleteSubOrganization).toHaveBeenCalled();
+    expect(done.stepsDone).toEqual(["accounts", "tombstone"]);
   });
 
-  it("resumeDelete re-checks a stored sub-org before deleting it", async () => {
-    const s = await setup({ tkFails: true });
-    const pending = await pendingAfterTkFailure(s);
-    expect(pending.walletAddress).toBe(ethAddressFromDidKey(s.wallet.didKey));
-    s.deleteSubOrganization.mockClear();
+  it("resumeDelete does not read the sub-org (it may already be gone): accounts holds the deletion to the DID's own", async () => {
+    const s = await setup();
+    const pending = await pendingBeforeAccounts(s);
     s.getWalletAccounts.mockClear();
-    const err = await resumeDelete(
-      s.cfg,
-      { ...pending, subOrganizationId: OTHER_SUB },
-      { turnkeyWithUserStamper: s.turnkey }
-    ).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(DeleteIncompleteError);
-    expect((err as DeleteIncompleteError).cause).toBeInstanceOf(TurnkeyError);
-    expect((err as DeleteIncompleteError).cause).toMatchObject({ code: "sub_org_mismatch" });
-    expect(s.getWalletAccounts).toHaveBeenCalledWith({
-      organizationId: OTHER_SUB,
-      paginationOptions: { limit: "100" },
-    });
-    expect(s.deleteSubOrganization).not.toHaveBeenCalled();
-    expect(s.dir.submitted).toHaveLength(0);
-  });
-
-  it("resumeDelete refuses a stored walletAddress that is not the tombstone signer's", async () => {
-    const s = await setup({ tkFails: true });
-    const pending = await pendingAfterTkFailure(s);
-    s.deleteSubOrganization.mockClear();
-    const err = await resumeDelete(
-      s.cfg,
-      { ...pending, subOrganizationId: OTHER_SUB, walletAddress: OTHER_WALLET },
-      { turnkeyWithUserStamper: s.turnkey }
-    ).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(DeleteIncompleteError);
-    expect((err as DeleteIncompleteError).cause).toMatchObject({ code: "sub_org_mismatch" });
-    expect(s.deleteSubOrganization).not.toHaveBeenCalled();
-  });
-
-  it("resumeDelete checks the stored sub-org right before the Turnkey delete", async () => {
-    const s = await setup({ tkFails: true });
-    const pending = await pendingAfterTkFailure(s);
-    s.order.length = 0;
-    await resumeDelete(s.cfg, pending, { turnkeyWithUserStamper: s.turnkey });
-    expect(s.order).toEqual(["audit", "wallets", "turnkey", "submit"]);
-  });
-});
-
-describe("resumeDelete from stepsDone [] checks the sub-org before DELETE /me (fix round 1)", () => {
-  /** A pending stopped at DELETE /me (network error), so stepsDone is []. */
-  async function pendingBeforeAccounts() {
-    const s = await setup({
-      accounts: async () => {
-        throw new TypeError("offline");
-      },
-    });
-    const pending = ((await deleteAccount(...s.args()).catch((e: unknown) => e)) as DeleteIncompleteError).pending;
-    expect(pending.stepsDone).toEqual([]);
-    s.accounts.mockReset();
-    s.accounts.mockImplementation(async () => new Response(null, { status: 204 }));
-    s.order.length = 0;
-    return { s, pending };
-  }
-
-  it("a wrong stored sub-org forgets nothing and deletes nothing", async () => {
-    const { s, pending } = await pendingBeforeAccounts();
-    const err = await resumeDelete(
-      s.cfg,
-      { ...pending, subOrganizationId: OTHER_SUB },
-      { turnkeyWithUserStamper: s.turnkey, session: s.session }
-    ).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(DeleteIncompleteError);
-    expect((err as DeleteIncompleteError).cause).toMatchObject({ code: "sub_org_mismatch" });
-    expect((err as DeleteIncompleteError).pending.stepsDone).toEqual([]);
-    expect(s.accounts).not.toHaveBeenCalled();
-    expect(s.deleteSubOrganization).not.toHaveBeenCalled();
-    expect(s.dir.submitted).toHaveLength(0);
-  });
-
-  it("a stored walletAddress that is not the tombstone signer's forgets nothing", async () => {
-    const { s, pending } = await pendingBeforeAccounts();
-    const err = await resumeDelete(
-      s.cfg,
-      { ...pending, subOrganizationId: OTHER_SUB, walletAddress: OTHER_WALLET },
-      { turnkeyWithUserStamper: s.turnkey, session: s.session }
-    ).catch((e: unknown) => e);
-    expect((err as DeleteIncompleteError).cause).toMatchObject({ code: "sub_org_mismatch" });
-    expect(s.accounts).not.toHaveBeenCalled();
-  });
-
-  it("the right sub-org: checked once, before DELETE /me, then finishes", async () => {
-    const { s, pending } = await pendingBeforeAccounts();
-    const done = await resumeDelete(s.cfg, pending, { turnkeyWithUserStamper: s.turnkey, session: s.session });
-    expect(done.stepsDone).toEqual(["accounts", "turnkey", "tombstone"]);
-    expect(s.order).toEqual(["audit", "wallets", "accounts", "audit", "turnkey", "submit"]);
+    await resumeDelete(s.cfg, pending, { turnkeyWithUserStamper: s.turnkey, session: s.session });
+    expect(s.getWalletAccounts).not.toHaveBeenCalled();
   });
 });
 
 describe("a PendingDeletion is a bearer credential (R6-F4)", () => {
   it("DeleteIncompleteError keeps pending out of its enumerable fields and its JSON", async () => {
-    const s = await setup({ tkFails: true });
+    const s = await setup();
+    s.dir.beforeSubmit = () => json({ error: "bad gateway" }, 502);
     const err = (await deleteAccount(...s.args()).catch((e: unknown) => e)) as DeleteIncompleteError;
     expect(err).toBeInstanceOf(DeleteIncompleteError);
     const sig = err.pending.signedTombstone.sig;
@@ -697,8 +745,9 @@ describe("a PendingDeletion is a bearer credential (R6-F4)", () => {
 });
 
 // Contract 3 (R8-F8): accounts refuses DELETE /me with 409 sole_org_admin while the caller is
-// the only OrgAdmin of an org, with the org DIDs in a body field `orgs` or, failing that, in
-// the message. Nothing is deleted: the signed tombstone is dropped, Turnkey and the DID untouched.
+// the only OrgAdmin of an org, with the org DIDs in `error.orgs` (the SDK also reads them beside
+// it or in the message). Final, no Retry-After. Nothing is deleted: the signed tombstone is
+// dropped, the sub-org and the DID untouched.
 describe("DELETE /me 409 sole_org_admin is SoleOrgAdminError (contract 3)", () => {
   const ORG1 = "did:dimo:" + "a".repeat(24);
   const ORG2 = "did:dimo:" + "b2".repeat(12);
@@ -725,7 +774,6 @@ describe("DELETE /me 409 sole_org_admin is SoleOrgAdminError (contract 3)", () =
     expect(e).toMatchObject({ name: "SoleOrgAdminError", code: "sole_org_admin", status: 409 });
     expect((e as SoleOrgAdminError).orgs).toEqual([ORG1, ORG2]);
     expect((e as Error).message).toMatch(/^sole_org_admin: /);
-    expect(s.deleteSubOrganization).not.toHaveBeenCalled();
     expect(s.dir.submitted).toHaveLength(0);
     expect(s.tombstoned()).toBe(false);
   });
@@ -796,7 +844,7 @@ describe("DELETE /me 409 sole_org_admin is SoleOrgAdminError (contract 3)", () =
     expect(e.orgs).toEqual([]);
   });
 
-  it("another 409 stays a plain AccountsError", async () => {
+  it("another 409 without Retry-After stays a plain AccountsError", async () => {
     const s = await setup({ accounts: refuse({ error: { code: "conflict", message: "busy" }, orgs: [ORG1] }) });
     const e = await deleteAccount(...s.args()).catch((x: unknown) => x);
     expect(e).toBeInstanceOf(AccountsError);
@@ -804,20 +852,16 @@ describe("DELETE /me 409 sole_org_admin is SoleOrgAdminError (contract 3)", () =
     expect(e).toMatchObject({ code: "conflict", status: 409 });
   });
 
-  it("resumeDelete from stepsDone [] surfaces it too, before anything is destroyed", async () => {
-    const s = await setup({
-      accounts: async () => {
-        throw new TypeError("offline");
-      },
-    });
-    const pending = ((await deleteAccount(...s.args()).catch((e: unknown) => e)) as DeleteIncompleteError).pending;
+  it("resumeDelete from stepsDone [] surfaces it too, leaving pending as it was", async () => {
+    const s = await setup();
+    const pending = await pendingBeforeAccounts(s);
     s.accounts.mockImplementation(refuse({ error: { code: "sole_org_admin", message: "x", orgs: [ORG1] } }));
     const e = await resumeDelete(s.cfg, pending, { turnkeyWithUserStamper: s.turnkey, session: s.session }).catch(
       (x: unknown) => x
     );
     expect(e).toBeInstanceOf(SoleOrgAdminError);
     expect((e as SoleOrgAdminError).orgs).toEqual([ORG1]);
-    expect(s.deleteSubOrganization).not.toHaveBeenCalled();
+    expect(pending.stepsDone).toEqual([]);
     expect(s.dir.submitted).toHaveLength(0);
   });
 });
