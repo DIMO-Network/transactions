@@ -9,16 +9,32 @@ export type AuditEntry = {
   createdAt: string;
 };
 
-const OP_FIELDS = new Set(["type", "rotationKeys", "verificationMethods", "alsoKnownAs", "services", "prev", "sig"]);
+const OP_FIELDS = new Set([
+  "type",
+  "rotationKeys",
+  "verificationMethods",
+  "alsoKnownAs",
+  "services",
+  "controlCommitment",
+  "effectiveAt",
+  "revokeSince",
+  "prev",
+  "sig",
+]);
+
+const OP_TYPES = new Set(["plc_operation", "plc_tombstone", "dimo_transfer", "dimo_revoke_since"]);
+
+/** The fields Go omits when unset (`*string` with omitempty): a string when present, never null. */
+const OPTIONAL_STRINGS = ["controlCommitment", "effectiveAt", "revokeSince"] as const;
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 const isStringArray = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string");
 
 /**
- * Check one entry's shape. Only the canonical person-DID form is accepted: the six
- * signed fields plus `sig`, arrays and maps never null (spec §6.5). Anything else
- * (controlled-asset fields, nulls) cannot be re-encoded to the bytes Go hashed.
+ * Check one entry's shape: the six signed fields plus `sig`, arrays and maps never null
+ * (spec §6.5), and a car's `controlCommitment`, `effectiveAt` and `revokeSince` as strings
+ * when present. Anything else (unknown fields, nulls) cannot be re-encoded to the bytes Go hashed.
  */
 function shapeOf(did: string, i: number, raw: unknown): AuditEntry {
   const bad = (why: string): never => {
@@ -33,7 +49,7 @@ function shapeOf(did: string, i: number, raw: unknown): AuditEntry {
   for (const k of Object.keys(op)) {
     if (!OP_FIELDS.has(k)) bad(`unexpected operation field ${k}`);
   }
-  if (op.type !== "plc_operation" && op.type !== "plc_tombstone")
+  if (typeof op.type !== "string" || !OP_TYPES.has(op.type))
     bad(`unexpected operation type ${JSON.stringify(op.type)}`);
   if (!isStringArray(op.rotationKeys)) bad("rotationKeys is not a string[]");
   if (!isStringArray(op.alsoKnownAs)) bad("alsoKnownAs is not a string[]");
@@ -48,6 +64,9 @@ function shapeOf(did: string, i: number, raw: unknown): AuditEntry {
     )
   )
     bad("services is not a map of {type, endpoint}");
+  for (const k of OPTIONAL_STRINGS) {
+    if (Object.hasOwn(op, k) && typeof op[k] !== "string") bad(`${k} is not a string`);
+  }
   if (op.prev !== null && typeof op.prev !== "string") bad("prev is neither null nor a string");
   if (typeof op.sig !== "string") bad("sig is not a string");
   return {
@@ -64,7 +83,12 @@ function shapeOf(did: string, i: number, raw: unknown): AuditEntry {
  * signed by one of its own rotation keys; every later entry's prev is the previous cid
  * and its signature verifies under one of the previous state's rotation keys (any of
  * them, as Go's VerifyOperationSignature); nothing follows a tombstone; and every cid is
- * computeCid(operation). An empty log is not verified: it throws too. Throws DirectoryIntegrityError on the first failure.
+ * computeCid(operation). A car's log verifies the same way: its controlCommitment and
+ * effectiveAt are hashed and signed like every field, and a dimo_transfer or
+ * dimo_revoke_since is signed by the previous state's rotation keys (the seller's custody
+ * key). The car rules themselves (eras, the delete marker, the 5-minute window) are the
+ * directory's, checked when it accepted each operation. An empty log is not verified: it
+ * throws too. Throws DirectoryIntegrityError on the first failure.
  */
 export function verifyAuditLog(did: string, raw: unknown[]): AuditEntry[] {
   if (raw.length === 0) throw new DirectoryIntegrityError(did, "audit log is empty");

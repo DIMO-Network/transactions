@@ -18,9 +18,12 @@ import {
   PolicyError,
 } from "../../../src/accounts/errors.js";
 import {
+  controlCase,
+  controlCases,
   FakeDirectory,
   json,
   k1Signer,
+  resolveControl,
   router,
   signedVector,
   strictReceiver,
@@ -171,12 +174,36 @@ describe("DirectoryClient.head (verified audit chain)", () => {
       /names DID/,
     ],
     [
-      "controlled-asset fields",
+      "an injected controlCommitment (hashed like every field)",
       (e) => {
         (e[1]!.operation as Record<string, unknown>).controlCommitment = "x";
         return e;
       },
-      /unexpected operation field controlCommitment/,
+      /is not the operation's cid/,
+    ],
+    [
+      "a null controlCommitment",
+      (e) => {
+        (e[1]!.operation as Record<string, unknown>).controlCommitment = null;
+        return e;
+      },
+      /controlCommitment is not a string/,
+    ],
+    [
+      "a numeric effectiveAt",
+      (e) => {
+        (e[1]!.operation as Record<string, unknown>).effectiveAt = 1;
+        return e;
+      },
+      /effectiveAt is not a string/,
+    ],
+    [
+      "an unknown operation field",
+      (e) => {
+        (e[1]!.operation as Record<string, unknown>).era = 1;
+        return e;
+      },
+      /unexpected operation field era/,
     ],
     [
       "a null alsoKnownAs",
@@ -189,10 +216,18 @@ describe("DirectoryClient.head (verified audit chain)", () => {
     [
       "an unknown operation type",
       (e) => {
-        (e[1]!.operation as Record<string, unknown>).type = "dimo_transfer";
+        (e[1]!.operation as Record<string, unknown>).type = "dimo_mint";
         return e;
       },
       /unexpected operation type/,
+    ],
+    [
+      "a person's update relabelled dimo_transfer (the type is hashed)",
+      (e) => {
+        e[1]!.operation.type = "dimo_transfer";
+        return e;
+      },
+      /is not the operation's cid/,
     ],
   ];
 
@@ -401,5 +436,185 @@ describe("DirectoryClient transport", () => {
 
   it("re-exports the core PolicyError", () => {
     expect(PolicyError).toBe(CorePolicyError);
+  });
+});
+
+/** A DirectoryClient over a FakeDirectory holding one control-state vector's car log. */
+function carClient(name: string) {
+  const c = controlCase(name);
+  const dir = new FakeDirectory(BASE);
+  dir.seed(c.did, c.ops.map(signedVector));
+  return {
+    dir,
+    did: c.did,
+    ops: c.ops,
+    c: new DirectoryClient(BASE, router({ [BASE]: dir.fetch }) as unknown as typeof fetch),
+  };
+}
+
+describe("car logs (controlCommitment, effectiveAt, revokeSince and the car op types)", () => {
+  it.each(controlCases)("$name: auditLog verifies the whole Go-signed log", async ({ name }) => {
+    const { c, did, ops } = carClient(name);
+    const log = await c.auditLog(did);
+    expect(log.map((e) => e.cid)).toEqual(ops.map((n) => vector(n).cid));
+    expect(log.map((e) => e.operation)).toEqual(ops.map(signedVector));
+  });
+
+  it.each(controlCases)(
+    "$name: head throws DeactivatedError (the log ends in the car's tombstone)",
+    async ({ name }) => {
+      const { c, did } = carClient(name);
+      await expect(c.head(did)).rejects.toBeInstanceOf(DeactivatedError);
+    }
+  );
+
+  it("head of a live car is its verified genesis, then its transfer, then its revoke_since", async () => {
+    for (const [ops, want] of [
+      [["car-genesis-k1-custody"], "car-genesis-k1-custody"],
+      [["car-genesis-k1-custody", "car-transfer"], "car-transfer"],
+      [["car-genesis-k1-custody", "car-revoke-since"], "car-revoke-since"],
+    ] as const) {
+      const dir = new FakeDirectory(BASE);
+      const did = vector("car-genesis-k1-custody").did;
+      dir.seed(did, ops.map(signedVector));
+      const c = new DirectoryClient(BASE, router({ [BASE]: dir.fetch }) as unknown as typeof fetch);
+      expect(await c.head(did)).toEqual({ cid: vector(want).cid, op: signedVector(want) });
+    }
+  });
+
+  type Entry = { did: string; cid: string; operation: Operation & Record<string, unknown>; createdAt: string };
+  // Each changes one field of a signed car operation and keeps the entry's cid: the cid no longer matches.
+  const tampers: [string, string, (e: Entry[]) => void][] = [
+    ["the tombstone's effectiveAt", "genesis-hard", (e) => void (e[1]!.operation.effectiveAt = "2026-12-08T12:00:01Z")],
+    ["a dropped effectiveAt", "genesis-hard", (e) => void delete e[1]!.operation.effectiveAt],
+    [
+      "the marker's mode (hard to soft)",
+      "genesis-hard",
+      (e) => void (e[1]!.operation.services = { dimo_delete: { type: "DimoDeleteMode", endpoint: "soft" } }),
+    ],
+    ["a dropped marker", "genesis-hard", (e) => void (e[1]!.operation.services = {})],
+    [
+      "the genesis's controlCommitment",
+      "genesis-soft",
+      (e) => void (e[0]!.operation.controlCommitment = vector("car-transfer").unsigned.controlCommitment),
+    ],
+    [
+      "the transfer's controlCommitment",
+      "genesis-transfer-hard",
+      (e) => void (e[1]!.operation.controlCommitment = vector("car-genesis-k1-custody").unsigned.controlCommitment),
+    ],
+    [
+      "the transfer's effectiveAt",
+      "genesis-transfer-hard",
+      (e) => void (e[1]!.operation.effectiveAt = "2026-05-01T00:00:00Z"),
+    ],
+    [
+      "the revoke_since window",
+      "genesis-revokesince-hard",
+      (e) => void (e[1]!.operation.revokeSince = "2026-08-01T00:00:00Z"),
+    ],
+  ];
+
+  it.each(tampers)("refuses %s: the cid is not the operation's", async (_what, name, tamper) => {
+    const { c, dir, did } = carClient(name);
+    dir.tamper = (entries) => {
+      tamper(entries as Entry[]);
+      return entries;
+    };
+    await integrity(c.auditLog(did), /is not the operation's cid/);
+  });
+
+  it("refuses a tampered marker even with a recomputed cid: the custody key never signed it", async () => {
+    const { c, dir, did } = carClient("genesis-soft");
+    dir.tamper = (entries) => {
+      const t = entries[1]!;
+      t.operation.services = { dimo_delete: { type: "DimoDeleteMode", endpoint: "hard" } };
+      t.cid = computeCid(t.operation);
+      return entries;
+    };
+    await integrity(c.auditLog(did), /signature does not verify/);
+  });
+});
+
+describe("DirectoryClient.control", () => {
+  it.each(controlCases)("$name: parses the vector's state, booleans filled in", async ({ did, state }) => {
+    const { c, fetchImpl } = client(json(state));
+    expect(await c.control(did)).toEqual({ deactivated: false, hardDeleted: false, ...state });
+    expect(fetchImpl.mock.calls[0]![0]).toBe(`${BASE}/${did}/control`);
+  });
+
+  it("genesis-hard: hardDeleted with no hardDeletedFrom (the hard delete covers everything from genesis)", async () => {
+    const { did, state } = controlCase("genesis-hard");
+    const got = (await client(json(state)).c.control(did))!;
+    expect(got.hardDeleted).toBe(true);
+    expect("hardDeletedFrom" in got).toBe(false);
+    expect(got.eras).toHaveLength(1);
+    expect(got.eras[0]!.start).toBeNull();
+  });
+
+  it("genesis-revokesince-hard: hardDeletedFrom is the rotation, and era 0 keeps its revocation window", async () => {
+    const { did, state } = controlCase("genesis-revokesince-hard");
+    const got = (await client(json(state)).c.control(did))!;
+    expect(got.hardDeletedFrom).toBe("2026-09-02T00:00:00Z");
+    expect(got.eras[0]!.revocations).toEqual([{ from: "2026-09-01T00:00:00Z", to: "2026-09-02T00:00:00Z" }]);
+  });
+
+  it("a live car: one open era, not deactivated", async () => {
+    const dir = new FakeDirectory(BASE);
+    const did = vector("car-genesis-k1-custody").did;
+    dir.seed(did, [signedVector("car-genesis-k1-custody")]);
+    const c = new DirectoryClient(BASE, router({ [BASE]: dir.fetch }) as unknown as typeof fetch);
+    expect(await c.control(did)).toEqual({
+      did,
+      eras: [
+        {
+          number: 0,
+          start: null,
+          end: null,
+          controlCommitment: vector("car-genesis-k1-custody").unsigned.controlCommitment,
+        },
+      ],
+      deactivated: false,
+      hardDeleted: false,
+    });
+  });
+
+  it("an uncontrolled DID has no eras; an unknown DID is null", async () => {
+    const { c } = chainClient(3);
+    expect(await c.control(DID)).toEqual({ did: DID, eras: [], deactivated: false, hardDeleted: false });
+    expect(await c.control("did:dimo:aaaaaaaaaaaaaaaaaaaaaaaa")).toBeNull();
+  });
+
+  const malformed: [string, (s: Record<string, unknown>) => unknown][] = [
+    ["another DID", (s) => ({ ...s, did: VECTOR_CHAIN_DID })],
+    ["no eras", (s) => ({ ...s, eras: undefined })],
+    ["an era number that is not whole", (s) => ({ ...s, eras: [{ ...(s.eras as object[])[0], number: 0.5 }] })],
+    ["an era end that is not a time", (s) => ({ ...s, eras: [{ ...(s.eras as object[])[0], end: "soon" }] })],
+    ["a missing commitment", (s) => ({ ...s, eras: [{ ...(s.eras as object[])[0], controlCommitment: undefined }] })],
+    ["a string deactivated", (s) => ({ ...s, deactivated: "true" })],
+    ["hardDeleted on a live DID", (s) => ({ ...s, deactivated: false })],
+    [
+      "hardDeletedFrom without hardDeleted",
+      (s) => ({ ...s, hardDeleted: false, hardDeletedFrom: "2026-06-01T00:00:00Z" }),
+    ],
+    [
+      "a revocation without to",
+      (s) => ({ ...s, eras: [{ ...(s.eras as object[])[0], revocations: [{ from: "2026-06-01T00:00:00Z" }] }] }),
+    ],
+    ["an array", () => []],
+  ];
+  it.each(malformed)("refuses %s: DirectoryIntegrityError", async (_name, mutate) => {
+    const { did, state } = controlCase("genesis-hard");
+    await integrity(client(json(mutate(structuredClone(state)))).c.control(did), /control state/);
+  });
+
+  it("maps a 400 to DirectoryRejectedError and a 5xx to DirectoryUnavailableError", async () => {
+    const { did } = controlCase("genesis-hard");
+    await expect(client(json({ error: "bad" }, 400)).c.control(did)).rejects.toBeInstanceOf(DirectoryRejectedError);
+    await expect(client(json({ error: "down" }, 503)).c.control(did)).rejects.toBeInstanceOf(DirectoryUnavailableError);
+  });
+
+  it("the test fakes' resolver makes every vector's state (so the fakes serve what the directory does)", () => {
+    for (const c of controlCases) expect(resolveControl(c.did, c.ops.map(signedVector)), c.name).toEqual(c.state);
   });
 });

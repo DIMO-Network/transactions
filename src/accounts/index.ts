@@ -119,7 +119,14 @@ export {
   validateAppName,
   validateRedirectUri,
 } from "./core/index.js";
-export { type AuditEntry, type DidDocument, DirectoryClient, type Head } from "./directory/client.js";
+export {
+  type AuditEntry,
+  type ControlEra,
+  type ControlState,
+  type DidDocument,
+  DirectoryClient,
+  type Head,
+} from "./directory/client.js";
 export { verifyAuditLog } from "./directory/verify.js";
 export {
   AccountSdkError,

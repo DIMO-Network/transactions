@@ -13,5 +13,12 @@ export {
   InvalidDidError,
   NetworkError,
 } from "../errors.js";
-export { type AuditEntry, type DidDocument, DirectoryClient, type Head } from "./client.js";
+export {
+  type AuditEntry,
+  type ControlEra,
+  type ControlState,
+  type DidDocument,
+  DirectoryClient,
+  type Head,
+} from "./client.js";
 export { verifyAuditLog } from "./verify.js";

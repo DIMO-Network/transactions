@@ -15,7 +15,9 @@ import {
   type UnsignedOperation,
   verifyOpSignature,
 } from "../../src/accounts/core/index.js";
+import type { ControlState } from "../../src/accounts/directory/client.js";
 import type { Signer } from "../../src/accounts/signers/types.js";
+import controlVectors from "./fixtures/control-state.json";
 import vectors from "./fixtures/did-ops.json";
 
 export type VectorCase = {
@@ -36,6 +38,80 @@ export const signedVector = (name: string): Operation => ({
   ...vector(name).unsigned,
   sig: vector(name).sig,
 });
+
+/** The control-state vectors: a car log, by its did-ops.json case names, and the state /control serves for it. */
+export type ControlStateCase = { name: string; did: string; ops: string[]; state: Record<string, unknown> };
+export const controlCases = controlVectors.cases as unknown as ControlStateCase[];
+export const controlCase = (name: string): ControlStateCase => controlCases.find((c) => c.name === name)!;
+
+/** The salts of the vectors' car openings (did-directory internal/did/vectors.go). */
+export const VECTOR_CAR_SALT = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+export const VECTOR_CAR_TRANSFER_SALT = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8";
+export const VECTOR_CAR_REVOKE_SINCE_SALT = "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8";
+
+type WireEra = {
+  number: number;
+  start: string | null;
+  end: string | null;
+  controlCommitment: string;
+  revocations?: { from: string; to: string }[];
+};
+
+/**
+ * The control state did-directory's ResolveControlState makes from a log, in /control's JSON
+ * (false and absent fields omitted). Test-only: the fakes serve it, and it is checked against the
+ * control-state vectors.
+ */
+export function resolveControl(did: string, ops: readonly Operation[]): Record<string, unknown> {
+  const eras: WireEra[] = [];
+  let deactivated = false;
+  let hardDeleted = false;
+  let hardDeletedFrom: string | undefined;
+  const current = () => (deactivated ? undefined : eras.at(-1));
+  for (const op of ops) {
+    const cur = current();
+    if (op.type === "plc_operation") {
+      if (op.prev === null && op.controlCommitment !== undefined)
+        eras.push({ number: 0, start: null, end: null, controlCommitment: op.controlCommitment });
+    } else if (op.type === "dimo_transfer") {
+      if (!cur || op.effectiveAt === undefined || op.controlCommitment === undefined) continue;
+      cur.end = op.effectiveAt;
+      eras.push({ number: cur.number + 1, start: op.effectiveAt, end: null, controlCommitment: op.controlCommitment });
+    } else if (op.type === "dimo_revoke_since") {
+      if (!cur || !op.revokeSince || !op.effectiveAt || op.controlCommitment === undefined) continue;
+      cur.revocations = [...(cur.revocations ?? []), { from: op.revokeSince, to: op.effectiveAt }];
+      cur.end = op.effectiveAt;
+      eras.push({
+        number: cur.number + 1,
+        start: op.effectiveAt,
+        end: null,
+        controlCommitment: op.controlCommitment,
+        revocations: cur.revocations.map((r) => ({ ...r })),
+      });
+    } else {
+      if (cur) {
+        if (cur.end === null && op.effectiveAt !== undefined) cur.end = op.effectiveAt;
+        const m = op.services.dimo_delete;
+        if (Object.keys(op.services).length === 1 && m?.type === "DimoDeleteMode" && m.endpoint === "hard") {
+          hardDeleted = true;
+          if (cur.start !== null) hardDeletedFrom = cur.start;
+        }
+      }
+      deactivated = true;
+    }
+  }
+  return {
+    did,
+    eras,
+    ...(deactivated ? { deactivated } : {}),
+    ...(hardDeleted ? { hardDeleted } : {}),
+    ...(hardDeletedFrom === undefined ? {} : { hardDeletedFrom }),
+  };
+}
+
+/** resolveControl as DirectoryClient.control returns it (booleans always present). */
+export const controlOf = (did: string, ops: readonly Operation[]): ControlState =>
+  ({ deactivated: false, hardDeleted: false, ...resolveControl(did, ops) }) as ControlState;
 
 /**
  * The vectors' chain: genesis-wallet-r1-signing -> update-add-device ->
@@ -167,6 +243,15 @@ export class FakeDirectory {
       const out = structuredClone(log);
       return json(this.tamper ? this.tamper(out) : out);
     }
+    if (rest.endsWith("/control")) {
+      if (!log) return json({ error: "DID not found" }, 404);
+      return json(
+        resolveControl(
+          did,
+          log.map((e) => e.operation)
+        )
+      );
+    }
     if ((init.method ?? "GET") === "POST") {
       const op = JSON.parse(init.body as string) as Operation;
       const early = this.beforeSubmit?.(did, op);
@@ -217,6 +302,8 @@ export class FakeDirectory {
         409
       );
     if (!signedBy(current.operation.rotationKeys)) return json({ error: "invalid signature" }, 400);
+    if (op.type === "plc_tombstone" && current.operation.controlCommitment !== undefined && !op.effectiveAt)
+      return json({ error: "invalid transition: deactivating a controlled DID requires effectiveAt" }, 400);
     log.push({ did, cid, operation: op, createdAt: "t" });
     return json({ did, cid });
   }

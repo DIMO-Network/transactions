@@ -37,6 +37,36 @@ export type DidDocument = {
 /** A verified head: the last audit entry's cid and operation. */
 export type Head = { cid: string; op: Operation };
 
+/**
+ * One control era of a car, as did-directory's pkg/control.Era. Times are RFC 3339 as the
+ * directory writes them: `start` is null for the genesis era (open at the front), `end` null
+ * for the current era. `revocations` are revoke_since compromise windows, when there are any.
+ */
+export type ControlEra = {
+  number: number;
+  start: string | null;
+  end: string | null;
+  controlCommitment: string;
+  revocations?: { from: string; to: string }[];
+};
+
+/**
+ * A DID's control state, as GET /:did/control serves it (pkg/control.State), oldest era first.
+ * An uncontrolled DID (a person, an org, an app) has no eras. `deactivated`: the log ends in a
+ * tombstone, which closed the final era at its `end`. `hardDeleted`: that tombstone carries the
+ * hard delete marker, which refuses everything inside the final era (its controller included)
+ * and leaves the eras before it as after a sale. `hardDeletedFrom` is the final era's start;
+ * absent with `hardDeleted` it means from genesis, so treat it as minus infinity: never compare a
+ * time against `new Date(undefined)`.
+ */
+export type ControlState = {
+  did: string;
+  eras: ControlEra[];
+  deactivated: boolean;
+  hardDeleted: boolean;
+  hardDeletedFrom?: string;
+};
+
 async function readBody(res: Response): Promise<{ message: string; body: unknown }> {
   const fallback = `directory returned HTTP ${res.status}`;
   try {
@@ -54,6 +84,59 @@ async function readJson(did: string, res: Response): Promise<unknown> {
   } catch (cause) {
     throw new DirectoryIntegrityError(did, "response is not JSON", { cause });
   }
+}
+
+const isTime = (v: unknown): v is string => typeof v === "string" && Number.isFinite(Date.parse(v));
+
+const isWindow = (v: unknown): v is { from: string; to: string } =>
+  typeof v === "object" && v !== null && isTime((v as { from?: unknown }).from) && isTime((v as { to?: unknown }).to);
+
+/** pkg/control.State from a /control body, or DirectoryIntegrityError when it is not one for `did`. */
+function controlState(did: string, body: unknown): ControlState {
+  const bad = (why: string): never => {
+    throw new DirectoryIntegrityError(did, `control state: ${why}`);
+  };
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return bad("not an object");
+  const b = body as Record<string, unknown>;
+  if (b.did !== did) bad(`names DID ${JSON.stringify(b.did)}`);
+  if (!Array.isArray(b.eras)) return bad("eras is not an array");
+  const eras = b.eras.map((raw: unknown, i): ControlEra => {
+    const e = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
+    if (!Number.isSafeInteger(e.number) || (e.number as number) < 0) bad(`era ${i}: number is not a whole number`);
+    for (const k of ["start", "end"] as const) {
+      if (e[k] !== null && !isTime(e[k])) bad(`era ${i}: ${k} is neither null nor a time`);
+    }
+    if (typeof e.controlCommitment !== "string") bad(`era ${i}: controlCommitment is not a string`);
+    const revocations = e.revocations;
+    if (revocations !== undefined && !(Array.isArray(revocations) && revocations.every(isWindow))) {
+      bad(`era ${i}: revocations is not a list of {from, to}`);
+    }
+    return {
+      number: e.number as number,
+      start: e.start as string | null,
+      end: e.end as string | null,
+      controlCommitment: e.controlCommitment as string,
+      ...(revocations === undefined
+        ? {}
+        : { revocations: (revocations as { from: string; to: string }[]).map((r) => ({ from: r.from, to: r.to })) }),
+    };
+  });
+  for (const k of ["deactivated", "hardDeleted"] as const) {
+    if (b[k] !== undefined && typeof b[k] !== "boolean") bad(`${k} is not a boolean`);
+  }
+  const deactivated = b.deactivated === true;
+  const hardDeleted = b.hardDeleted === true;
+  if (hardDeleted && !deactivated) bad("hardDeleted on a DID that is not deactivated");
+  if (b.hardDeletedFrom !== undefined && (!hardDeleted || !isTime(b.hardDeletedFrom))) {
+    bad("hardDeletedFrom is not the time of a hard delete");
+  }
+  return {
+    did,
+    eras,
+    deactivated,
+    hardDeleted,
+    ...(b.hardDeletedFrom === undefined ? {} : { hardDeletedFrom: b.hardDeletedFrom as string }),
+  };
 }
 
 const MAX_RETRIES = 3;
@@ -162,6 +245,22 @@ export class DirectoryClient {
     const last = (await this.auditLog(did)).at(-1)!;
     if (last.operation.type === "plc_tombstone") throw new DeactivatedError(did);
     return { cid: last.cid, op: last.operation };
+  }
+
+  /**
+   * The DID's control state (GET /:did/control): its eras, and whether it is deactivated or
+   * hard-deleted. Unknown DID gives null. A tombstoned DID answers 200 with `deactivated`.
+   * This is the directory's resolution of the log, checked for shape but not re-derived from
+   * the verified audit log; head() and auditLog() are the verified reads.
+   */
+  async control(did: string): Promise<ControlState | null> {
+    const res = await this.request(this.url(did, "/control"));
+    if (res.status === 404) return null;
+    if (!res.ok) {
+      const { message, body } = await readBody(res);
+      throw new DirectoryRejectedError(message, res.status, body);
+    }
+    return controlState(did, await readJson(did, res));
   }
 
   /** Submit a signed operation. The returned cid is checked against computeCid(op). */
