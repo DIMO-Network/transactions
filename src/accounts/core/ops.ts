@@ -85,6 +85,7 @@ export function buildSetAliases(head: UnsignedOperation, prevCid: string, aliase
   return next(head, prevCid, { alsoKnownAs: [...aliases] });
 }
 
+/** A person's (or any uncontrolled DID's) tombstone. A car's needs effectiveAt and the marker: buildCarTombstone. */
 export function buildTombstone(prevCid: string): UnsignedOperation {
   return {
     type: "plc_tombstone",

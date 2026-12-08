@@ -18,6 +18,15 @@ export type CarsContext = {
   now?: () => Date;
 };
 
-export { addCar, type CarEntry, finishCar, listCars, VEHICLE_CONTROL } from "./cars.js";
+export { addCar, type CarEntry, type CarState, finishCar, listCars, VEHICLE_CONTROL } from "./cars.js";
+export {
+  type CarDeleteIncompleteCode,
+  CarDeleteIncompleteError,
+  type CarDeletion,
+  deleteCar,
+  type DeleteCarArgs,
+  type PendingCarDeletion,
+  resumeCarDelete,
+} from "./delete.js";
 export { openRepository } from "./repository.js";
 export { carAccess, DELEGATION, listShares, revokeShare, shareCar, type ShareCarArgs } from "./sharing.js";

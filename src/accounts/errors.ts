@@ -383,6 +383,25 @@ export class SoleOrgAdminError extends AccountsError {
   }
 }
 
+/**
+ * deleteAccount refused before signing anything: the person still controls live cars, which
+ * would be stranded without the custody keys the account's sub-org holds (nobody could delete,
+ * sell or revoke them again). `cars` lists their DIDs. Delete each with deleteCar (or sell it),
+ * then call deleteAccount again. Sold, deleted and unfinished cars do not count.
+ */
+export class CarsActiveError extends AccountSdkError {
+  declare readonly code: "cars_active";
+  readonly cars: readonly string[];
+  constructor(cars: readonly string[]) {
+    super(
+      "cars_active",
+      `the account still controls ${cars.length} active car${cars.length === 1 ? "" : "s"} (${cars.join(", ")}): delete or sell them first`
+    );
+    this.name = "CarsActiveError";
+    this.cars = [...cars];
+  }
+}
+
 export type UsageErrorCode =
   | "scope_missing"
   | "audience_empty"
@@ -407,7 +426,10 @@ export type UsageErrorCode =
   | "token_invalid"
   | "jkt_invalid"
   | "device_key_invalid"
-  | "language_invalid";
+  | "language_invalid"
+  | "car_deleted"
+  | "car_not_controlled"
+  | "cars_required";
 
 /** The SDK was called in a way it refuses: a missing scope or config, a misbehaving DpopKey, or a guarded action. */
 export class UsageError extends AccountSdkError {

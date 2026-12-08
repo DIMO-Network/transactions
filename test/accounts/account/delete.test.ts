@@ -11,16 +11,26 @@ import {
 import type { StampedRequest } from "../../../src/accounts/account/session-account.js";
 import { generateDpopKey } from "../../../src/accounts/auth/dpop.js";
 import type { Session } from "../../../src/accounts/auth/signin.js";
+import { VEHICLE_CONTROL } from "../../../src/accounts/cars/index.js";
 import {
+  buildCarGenesis,
+  buildCarTombstone,
+  buildPersonOrgHostUpdate,
   buildSetAliases,
   computeCid,
+  controlCommitment,
+  deriveDid,
   encodeSigningPayload,
   ethAddressFromDidKey,
+  type Operation,
   toChecksumAddress,
+  type UnsignedOperation,
   verifyOpSignature,
 } from "../../../src/accounts/core/index.js";
+import { DirectoryClient } from "../../../src/accounts/directory/client.js";
 import {
   AccountsError,
+  CarsActiveError,
   DeactivatedError,
   DirectoryRejectedError,
   HeadMovedError,
@@ -29,7 +39,19 @@ import {
   TurnkeyError,
   UsageError,
 } from "../../../src/accounts/errors.js";
-import { cfgFor, FakeDirectory, type Handler, json, k1Signer, router } from "../helpers.js";
+import type { OrgHostClient } from "../../../src/accounts/orghost/client.js";
+import { fakeOrgHost, HOST } from "../cars/fakes.js";
+import {
+  cfgFor,
+  FakeDirectory,
+  type Handler,
+  json,
+  k1Signer,
+  router,
+  signedVector,
+  vector,
+  VECTOR_CAR_SALT,
+} from "../helpers.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -863,5 +885,126 @@ describe("DELETE /me 409 sole_org_admin is SoleOrgAdminError (contract 3)", () =
     expect((e as SoleOrgAdminError).orgs).toEqual([ORG1]);
     expect(pending.stepsDone).toEqual([]);
     expect(s.dir.submitted).toHaveLength(0);
+  });
+});
+
+describe("deleteAccount refuses while a car is active (CarsActiveError), before anything is signed", () => {
+  const salt = (b: number) => Buffer.from(new Uint8Array(32).fill(b)).toString("base64url");
+  const sign = async (key: ReturnType<typeof k1Signer>, op: UnsignedOperation): Promise<Operation> => ({
+    ...op,
+    sig: await key.sign(encodeSigningPayload(op)),
+  });
+
+  /** A car of `person`'s, live, deleted (soft or hard) or sold, with its opening. */
+  async function car(person: string, b: number, then: "live" | "soft" | "hard" | "sold") {
+    const custody = k1Signer(b.toString(16).padStart(2, "0").repeat(32));
+    const opening = { controller: person, era: 0, salt: salt(b) };
+    const genesis = buildCarGenesis({ custodyKey: custody.didKey, commitment: controlCommitment(opening) });
+    const ops = [await sign(custody, genesis)];
+    const prev = computeCid(ops[0]!);
+    if (then === "soft" || then === "hard") {
+      ops.push(await sign(custody, buildCarTombstone(prev, new Date("2026-12-01T00:00:00Z"), then)));
+    } else if (then === "sold") {
+      const buyer = { controller: "did:dimo:bbbbbbbbbbbbbbbbbbbbbbbb", era: 1, salt: salt(b + 1) };
+      const transfer: UnsignedOperation = {
+        type: "dimo_transfer",
+        rotationKeys: [k1Signer("99".repeat(32)).didKey],
+        verificationMethods: {},
+        alsoKnownAs: [],
+        services: {},
+        controlCommitment: controlCommitment(buyer),
+        effectiveAt: "2026-11-01T00:00:00Z",
+        prev,
+      };
+      ops.push(await sign(custody, transfer));
+    }
+    return { did: deriveDid(genesis), ops, opening };
+  }
+
+  /** setup(), with the person's repository open (dimo_org_host on the head) and `cars` holding these cars. */
+  async function withCars(cars: { did: string; ops: Operation[] | null; opening: unknown }[]) {
+    const s = await setup();
+    await s.dir.append(s.did, s.owner, (head, cid) => buildPersonOrgHostUpdate(head, cid, HOST));
+    const orgHost = fakeOrgHost([], { registered: true });
+    for (const c of cars) {
+      if (c.ops) s.dir.seed(c.did, c.ops);
+      await orgHost.putRecord(s.did, VEHICLE_CONTROL, c.did, c.opening);
+    }
+    const ctx = {
+      person: s.did,
+      directory: new DirectoryClient(s.dir.base, s.fetchImpl as unknown as typeof fetch),
+      orgHost: orgHost as unknown as OrgHostClient,
+    };
+    s.order.length = 0;
+    const args = (over: Record<string, unknown> = { cars: ctx }) => [s.args()[0], { ...s.args()[1], ...over }] as const;
+    return { ...s, orgHost, ctx, withCarsArgs: args };
+  }
+
+  it("an active car: CarsActiveError names it; nothing signed, stamped, sent or tombstoned", async () => {
+    const vectorCar = vector("car-genesis-k1-custody").did;
+    const s0 = await setup();
+    // The vector car's opening names the vector wallet's DID, which is this person's.
+    expect(s0.did).toBe(vector("genesis-wallet-only").did);
+    const soft = await car(s0.did, 0x41, "soft");
+    const s = await withCars([
+      {
+        did: vectorCar,
+        ops: [signedVector("car-genesis-k1-custody")],
+        opening: { controller: s0.did, era: 0, salt: VECTOR_CAR_SALT },
+      },
+      soft,
+    ]);
+    const err = await deleteAccount(...s.withCarsArgs()).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(CarsActiveError);
+    expect((err as CarsActiveError).code).toBe("cars_active");
+    expect((err as CarsActiveError).cars).toEqual([vectorCar]);
+    expect(s.wallet.sign).not.toHaveBeenCalled();
+    expect(s.stampDeleteSubOrganization).not.toHaveBeenCalled();
+    expect(s.accounts).not.toHaveBeenCalled();
+    expect(s.tombstoned()).toBe(false);
+  });
+
+  it("only sold, deleted (soft and hard) and unfinished cars: the deletion goes ahead", async () => {
+    const s0 = await setup();
+    const sold = await car(s0.did, 0x51, "sold");
+    const soft = await car(s0.did, 0x53, "soft");
+    const hard = await car(s0.did, 0x55, "hard");
+    const unfinished = await car(s0.did, 0x57, "live");
+    const s = await withCars([sold, soft, hard, { ...unfinished, ops: null }]);
+    const res = await deleteAccount(...s.withCarsArgs());
+    expect(res.stepsDone).toEqual(["accounts", "tombstone"]);
+    expect(s.orgHost.listRecords).toHaveBeenCalledWith(s.did, VEHICLE_CONTROL);
+    expect(s.tombstoned()).toBe(true);
+  });
+
+  it("a live car under an opening that is not the person's does not block; the check runs before the wallet signs", async () => {
+    const theirs = await car("did:dimo:cccccccccccccccccccccccc", 0x61, "live");
+    const s = await withCars([theirs]);
+    await deleteAccount(...s.withCarsArgs());
+    // "resolve" is the router's label for a GET other than the audit log: here, the car's /control.
+    expect(s.order.indexOf("resolve")).toBeGreaterThan(s.order.indexOf("wallets"));
+    expect(s.order.indexOf("resolve")).toBeLessThan(s.order.indexOf("sign"));
+  });
+
+  it("a DID with a repository and no cars context (or one for another person): UsageError cars_required, nothing signed", async () => {
+    const s = await withCars([]);
+    for (const over of [{ cars: undefined }, { cars: { ...s.ctx, person: "did:dimo:cccccccccccccccccccccccc" } }]) {
+      const err = await deleteAccount(...s.withCarsArgs(over)).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(UsageError);
+      expect((err as UsageError).code).toBe("cars_required");
+    }
+    expect(s.wallet.sign).not.toHaveBeenCalled();
+    expect(s.accounts).not.toHaveBeenCalled();
+  });
+
+  it("a DID that never opened a repository holds no car: no cars context needed, and none is read", async () => {
+    const s = await setup();
+    const orgHost = fakeOrgHost([]);
+    const res = await deleteAccount(s.cfg, {
+      ...s.args()[1],
+      cars: { person: s.did, directory: new DirectoryClient(s.dir.base), orgHost: orgHost as unknown as OrgHostClient },
+    });
+    expect(res.stepsDone).toEqual(["accounts", "tombstone"]);
+    expect(orgHost.listRecords).not.toHaveBeenCalled();
   });
 });

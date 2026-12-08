@@ -2,10 +2,32 @@ import { describe, expect, it } from "vitest";
 
 import { carAccess, listShares, revokeShare, shareCar } from "../../../src/accounts/cars/index.js";
 import type { ReadAbility } from "../../../src/accounts/core/index.js";
-import { GRANTEE, makeCtx, NOW, PERSON } from "./fakes.js";
+import { UsageError } from "../../../src/accounts/errors.js";
+import { VECTOR_CAR_SALT } from "../helpers.js";
+import { GRANTEE, makeCtx, NOW, PERSON, VECTOR_CAR, vectorCarCtx } from "./fakes.js";
 
 const VEH = "did:dimo:bbbbbbbbbbbbbbbbbbbbbbbb";
 const base = { vehicle: VEH, to: GRANTEE, abilities: ["telemetry:read"] as ReadAbility[] };
+
+describe("shareCar and a deleted car", () => {
+  const opening = { controller: PERSON, era: 0, salt: VECTOR_CAR_SALT };
+  it.each(["car-tombstone-soft", "car-tombstone-hard"])(
+    "refuses a car deleted by %s, before writing (car_deleted)",
+    async (t) => {
+      const { ctx, orgHost } = await vectorCarCtx({ ops: ["car-genesis-k1-custody", t], openings: [opening] });
+      const err = await shareCar(ctx, { ...base, vehicle: VECTOR_CAR }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(UsageError);
+      expect((err as UsageError).code).toBe("car_deleted");
+      expect(orgHost.createRecord).not.toHaveBeenCalled();
+    }
+  );
+  it("shares a live car (the directory's control state is read first)", async () => {
+    const { ctx, orgHost, directory } = await vectorCarCtx({ ops: ["car-genesis-k1-custody"], openings: [opening] });
+    await shareCar(ctx, { ...base, vehicle: VECTOR_CAR });
+    expect(directory.control).toHaveBeenCalledWith(VECTOR_CAR);
+    expect(orgHost.createRecord).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("shareCar", () => {
   it("writes a grant that listShares reads back", async () => {

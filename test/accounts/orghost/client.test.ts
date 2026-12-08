@@ -106,6 +106,64 @@ describe("OrgHostClient", () => {
     });
   });
 
+  it("listCommits reads the whole log, after=<last seq> until an empty page, with read scope", async () => {
+    const commit = (seq: number, extra: Record<string, unknown> = {}) => ({
+      did: ORG,
+      seq,
+      prev: "p",
+      rev: "r",
+      op: "put",
+      collection: "network.dimo.org.vehicleControl",
+      rkey: VEH,
+      record: { controller: ORG, era: seq, salt: "s" },
+      committedBy: "",
+      committedAt: "2026-12-01T00:00:00Z",
+      sig: "x",
+      cid: `c${seq}`,
+      ...extra,
+    });
+    const { client, call, sessions } = await setup(
+      json(200, { commits: [commit(1), commit(2)] }),
+      json(200, { commits: [commit(3, { op: "tombstone", record: undefined })] }),
+      json(200, { commits: [] })
+    );
+    const out = await client.listCommits(ORG);
+    expect(out.map((c) => c.seq)).toEqual([1, 2, 3]);
+    expect(out[0]).toEqual({
+      seq: 1,
+      op: "put",
+      collection: "network.dimo.org.vehicleControl",
+      rkey: VEH,
+      record: { controller: ORG, era: 1, salt: "s" },
+      committedBy: "",
+      committedAt: "2026-12-01T00:00:00Z",
+      cid: "c1",
+    });
+    expect("record" in out[2]!).toBe(false);
+    expect([0, 1, 2].map((i) => call(i).url)).toEqual([
+      `${URL_}/orgs/${ORG}/commits?after=0`,
+      `${URL_}/orgs/${ORG}/commits?after=2`,
+      `${URL_}/orgs/${ORG}/commits?after=3`,
+    ]);
+    expect(sessions.mock.calls.every((c) => c[0] === "read")).toBe(true);
+  });
+
+  it("listCommits refuses a body without commits, a malformed commit, and paging that does not advance", async () => {
+    await expect((await setup(json(200, {}))).client.listCommits(ORG)).rejects.toMatchObject({
+      code: "invalid_response",
+    });
+    await expect((await setup(json(200, { commits: [{ seq: "1" }] }))).client.listCommits(ORG)).rejects.toMatchObject({
+      code: "invalid_response",
+    });
+    const same = { seq: 0, op: "put", collection: "c", rkey: "k", cid: "c0" };
+    await expect((await setup(json(200, { commits: [same] }))).client.listCommits(ORG)).rejects.toMatchObject({
+      code: "invalid_response",
+    });
+    await expect((await setup(json(403, { error: "forbidden" }))).client.listCommits(ORG)).rejects.toBeInstanceOf(
+      OrgHostError
+    );
+  });
+
   it("listRecords follows paging until an empty page, sending after=<last rkey>", async () => {
     const rec = (rkey: string) => ({
       uri: `at://${ORG}/c/${rkey}`,

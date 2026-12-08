@@ -24,6 +24,8 @@ describe("error hierarchy", () => {
       [
         "AccountSdkError",
         "AccountsError",
+        "CarDeleteIncompleteError",
+        "CarsActiveError",
         "ClockSkewError",
         "DeactivatedError",
         "DeleteHeadMovedError",

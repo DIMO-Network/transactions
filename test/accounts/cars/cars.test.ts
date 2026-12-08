@@ -1,11 +1,135 @@
 import { describe, expect, it } from "vitest";
 
+import { carState } from "../../../src/accounts/cars/cars.js";
 import { addCar, finishCar, listCars, VEHICLE_CONTROL } from "../../../src/accounts/cars/index.js";
 import { buildCarGenesis, controlCommitment, deriveDid } from "../../../src/accounts/core/index.js";
+import type { ControlState } from "../../../src/accounts/directory/client.js";
 import { DirectoryRejectedError } from "../../../src/accounts/errors.js";
 import type { CarCustody } from "../../../src/accounts/signers/turnkey-custody.js";
-import { k1Signer } from "../helpers.js";
-import { fakeCustody, makeCtx, PERSON } from "./fakes.js";
+import {
+  controlCase,
+  k1Signer,
+  VECTOR_CAR_REVOKE_SINCE_SALT,
+  VECTOR_CAR_SALT,
+  VECTOR_CAR_TRANSFER_SALT,
+} from "../helpers.js";
+import { BUYER, fakeCustody, makeCtx, PERSON, VECTOR_CAR, vectorCarCtx } from "./fakes.js";
+
+const ERA0 = { controller: PERSON, era: 0, salt: VECTOR_CAR_SALT };
+const BUYER_ERA1 = { controller: BUYER, era: 1, salt: VECTOR_CAR_TRANSFER_SALT };
+const ERA1_AFTER_REVOKE = { controller: PERSON, era: 1, salt: VECTOR_CAR_REVOKE_SINCE_SALT };
+const DELETED_AT = new Date("2026-12-08T12:00:00Z");
+
+describe("listCars: each car's state, from /control and the person's opening", () => {
+  it.each([
+    ["a live car the person controls", ["car-genesis-k1-custody"], PERSON, ERA0, { state: "active" }],
+    [
+      "their soft delete",
+      ["car-genesis-k1-custody", "car-tombstone-soft"],
+      PERSON,
+      ERA0,
+      { state: "deleted-soft", deletedAt: DELETED_AT },
+    ],
+    [
+      "a tombstone with no marker reads as soft",
+      ["car-genesis-k1-custody", "car-tombstone-plain"],
+      PERSON,
+      ERA0,
+      { state: "deleted-soft", deletedAt: DELETED_AT },
+    ],
+    [
+      "their hard delete of the genesis era (no hardDeletedFrom)",
+      ["car-genesis-k1-custody", "car-tombstone-hard"],
+      PERSON,
+      ERA0,
+      { state: "deleted-hard", deletedAt: DELETED_AT },
+    ],
+    ["a car they sold", ["car-genesis-k1-custody", "car-transfer"], PERSON, ERA0, { state: "sold" }],
+    [
+      "a car they sold, which the buyer then hard-deleted",
+      ["car-genesis-k1-custody", "car-transfer", "car-transfer-tombstone-hard"],
+      PERSON,
+      ERA0,
+      { state: "sold" },
+    ],
+    [
+      "the buyer: the car they bought",
+      ["car-genesis-k1-custody", "car-transfer"],
+      BUYER,
+      BUYER_ERA1,
+      { state: "active" },
+    ],
+    [
+      "the buyer's hard delete",
+      ["car-genesis-k1-custody", "car-transfer", "car-transfer-tombstone-hard"],
+      BUYER,
+      BUYER_ERA1,
+      { state: "deleted-hard", deletedAt: DELETED_AT },
+    ],
+    [
+      "after their revoke_since, with the new era's opening",
+      ["car-genesis-k1-custody", "car-revoke-since"],
+      PERSON,
+      ERA1_AFTER_REVOKE,
+      { state: "active" },
+    ],
+    [
+      "after their revoke_since, with only the old opening (it opens a closed era)",
+      ["car-genesis-k1-custody", "car-revoke-since"],
+      PERSON,
+      ERA0,
+      { state: "sold" },
+    ],
+    [
+      "their hard delete after a revoke_since",
+      ["car-genesis-k1-custody", "car-revoke-since", "car-revoke-since-tombstone-hard"],
+      PERSON,
+      ERA1_AFTER_REVOKE,
+      { state: "deleted-hard", deletedAt: DELETED_AT },
+    ],
+  ] as const)("%s", async (_name, ops, person, opening, want) => {
+    const { ctx } = await vectorCarCtx({ ops: [...ops], person, openings: [opening] });
+    expect(await listCars(ctx)).toEqual([{ did: VECTOR_CAR, finished: true, ...want }]);
+  });
+
+  it("an opening that is not the person's reads as sold, never active", async () => {
+    const { ctx } = await vectorCarCtx({ ops: ["car-genesis-k1-custody"], openings: [{ ...ERA0, controller: BUYER }] });
+    expect((await listCars(ctx))[0]!.state).toBe("sold");
+  });
+
+  it("an opening whose DID the directory does not know is unfinished", async () => {
+    const { ctx } = await vectorCarCtx({ ops: ["car-genesis-k1-custody"] });
+    await ctx.orgHost.putRecord(PERSON, VEHICLE_CONTROL, "did:dimo:dddddddddddddddddddddddd", ERA0);
+    expect(await listCars(ctx)).toEqual([
+      { did: "did:dimo:dddddddddddddddddddddddd", finished: false, state: "unfinished" },
+    ]);
+  });
+
+  // The control-state vectors as /control serves them, read by carState.
+  const served = (name: string): ControlState =>
+    ({ deactivated: false, hardDeleted: false, ...controlCase(name).state }) as ControlState;
+  it("genesis-hard: deleted-hard keyed off hardDeleted, though hardDeletedFrom is absent (from genesis)", () => {
+    const state = served("genesis-hard");
+    expect(state.hardDeletedFrom).toBeUndefined();
+    expect(carState(state, ERA0)).toEqual({ finished: true, state: "deleted-hard", deletedAt: DELETED_AT });
+  });
+  it("genesis-transfer-hard: the seller's car is sold, the buyer's is deleted-hard", () => {
+    expect(carState(served("genesis-transfer-hard"), ERA0)).toEqual({ finished: true, state: "sold" });
+    expect(carState(served("genesis-transfer-hard"), BUYER_ERA1).state).toBe("deleted-hard");
+  });
+  it("genesis-revokesince-hard: the new era's opening is deleted-hard; the old one alone does not open the final era", () => {
+    expect(carState(served("genesis-revokesince-hard"), ERA1_AFTER_REVOKE).state).toBe("deleted-hard");
+    expect(carState(served("genesis-revokesince-hard"), ERA0).state).toBe("sold");
+  });
+  it("genesis-soft: deleted-soft; no control state at all: unfinished", () => {
+    expect(carState(served("genesis-soft"), ERA0)).toEqual({
+      finished: true,
+      state: "deleted-soft",
+      deletedAt: DELETED_AT,
+    });
+    expect(carState(null, ERA0)).toEqual({ finished: false, state: "unfinished" });
+  });
+});
 
 describe("addCar", () => {
   it("writes the opening before submitting the genesis", async () => {
@@ -26,20 +150,20 @@ describe("addCar", () => {
     expect(car.finished).toBe(false);
     expect(car.error).toBeInstanceOf(Error);
     expect((car.error as Error).message).toBe("directory down");
-    expect(await listCars(ctx)).toEqual([{ did: car.did, finished: false }]);
+    expect(await listCars(ctx)).toEqual([{ did: car.did, finished: false, state: "unfinished" }]);
 
     await finishCar(ctx, car.did);
     const log = directory.logs.get(car.did)!;
     expect(log).toHaveLength(1);
     expect(deriveDid(log[0]!)).toBe(car.did);
     expect(log[0]!.rotationKeys).toEqual([(custody as ReturnType<typeof fakeCustody>).made[0]!.didKey]);
-    expect(await listCars(ctx)).toEqual([{ did: car.did, finished: true }]);
+    expect(await listCars(ctx)).toEqual([{ did: car.did, finished: true, state: "active" }]);
   });
 
   it("a finished car carries no error", async () => {
     const { ctx } = makeCtx();
     const car = await addCar(ctx);
-    expect(car).toEqual({ did: car.did, finished: true });
+    expect(car).toEqual({ did: car.did, finished: true, state: "active" });
   });
 
   it("a failed opening write rejects and submits nothing (design 4.3)", async () => {

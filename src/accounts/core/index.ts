@@ -12,7 +12,16 @@ export {
   validateAppName,
   validateRedirectUri,
 } from "./app-policy.js";
-export { assertCarDid, buildCarGenesis } from "./car-ops.js";
+export {
+  assertCarDeleteMode,
+  assertCarDid,
+  buildCarGenesis,
+  buildCarTombstone,
+  type CarDeleteMode,
+  DELETE_SERVICE_ID,
+  DELETE_SERVICE_TYPE,
+  rfc3339Seconds,
+} from "./car-ops.js";
 export { controlCommitment, type ControlOpening, newControlSalt, verifyControlOpening } from "./control.js";
 export { type DecodedDidKey, decodeDidKey, didKeyFromCompressed, ethAddressFromDidKey } from "./didkey.js";
 export { computeCid, deriveDid, encodeOperationCbor, encodeSigningPayload } from "./encoding.js";

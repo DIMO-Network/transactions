@@ -31,7 +31,8 @@ export type PolicyErrorCode =
   | "service_conflict"
   | "custody_key_missing"
   | "app_profile_invalid"
-  | "methods_required";
+  | "methods_required"
+  | "delete_mode_invalid";
 
 /** An operation would break the person-, org-, car- or app-DID policy (spec §5), or a key failed proof of possession. */
 export class PolicyError extends AccountSdkError {
@@ -64,7 +65,8 @@ export type EncodingErrorCode =
   | "address_invalid"
   | "utf8_invalid"
   | "control_invalid"
-  | "odrl_unsupported";
+  | "odrl_unsupported"
+  | "time_invalid";
 
 /** Input that cannot be encoded the way did-directory's Go code encodes it. */
 export class EncodingError extends AccountSdkError {

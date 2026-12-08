@@ -1,3 +1,4 @@
+import { DID_RE } from "../core/encoding.js";
 import { type CarGrant, decodeCarGrant, encodeCarGrant, READ_ABILITIES, type ReadAbility } from "../core/index.js";
 import { UsageError } from "../errors.js";
 import type { AccessEntry } from "../orghost/client.js";
@@ -29,8 +30,10 @@ function did(what: string, v: unknown): string {
  * `to`, `vehicle` and each client must be DIDs, `to` is not the person (`self_share`), no client may be `to` (`client_is_grantee`: the
  * grantee exchanging the grant is the caller, never a client), `abilities` a non-empty list of READ_ABILITIES
  * (a live ability such as `command:lock` is refused), and `validTo` a valid Date after now. Repeated abilities are sent once, in first-seen order.
- * Validity starts a minute before now; the purpose defaults to "login". The record is created
- * with `createRecord` (the host picks its key); `pending` is true when the host parked the write.
+ * Validity starts a minute before now; the purpose defaults to "login". Then a `did:dimo` vehicle the
+ * directory shows deactivated (deleted, soft or hard) is refused (`car_deleted`) before anything is
+ * written. The record is created with `createRecord` (the host picks its key); `pending` is true when
+ * the host parked the write.
  */
 export async function shareCar(ctx: CarsContext, args: ShareCarArgs): Promise<{ uri: string; pending: boolean }> {
   did("to", args.to);
@@ -58,6 +61,10 @@ export async function shareCar(ctx: CarsContext, args: ShareCarArgs): Promise<{ 
   }
   if (args.purpose !== undefined && (typeof args.purpose !== "string" || args.purpose === "")) {
     throw new UsageError("validity_invalid", "purpose must be a non-empty string when given");
+  }
+
+  if (DID_RE.test(args.vehicle) && (await ctx.directory.control(args.vehicle))?.deactivated) {
+    throw new UsageError("car_deleted", `${args.vehicle} is deleted: it cannot be shared`);
   }
 
   const grant: CarGrant = {

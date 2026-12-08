@@ -26,6 +26,22 @@ export type StoredRecord = {
 export type AccessEntry = { to: string; from: string; abilities: string[]; uri: string; refused?: unknown };
 
 /**
+ * One commit of an org's repository log (did-directory's repo.Committed), oldest first: every
+ * version of every record, so an older opening of `network.dimo.org.vehicleControl` is here after
+ * the record moved on. `record` is absent on a tombstone (`op` "tombstone").
+ */
+export type RepoCommit = {
+  seq: number;
+  op: string;
+  collection: string;
+  rkey: string;
+  record?: unknown;
+  committedBy: string;
+  committedAt: string;
+  cid: string;
+};
+
+/**
  * The org host answered with an error. The host's body is `{error, code?}`: `message` is its
  * `error` text and `code` its `code` (`invalid_token`, `insufficient_scope`,
  * `too_many_requests`, `temporarily_unavailable`), or `http_<status>` when the host sent none. The SDK
@@ -161,6 +177,28 @@ export class OrgHostClient {
     await this.ok(res);
   }
 
+  /**
+   * GET /orgs/:org/commits (read; the host requires `org:admin`, which the org itself has): the
+   * whole log, following `after=<last seq>` until a page comes back empty, as listRecords does.
+   */
+  async listCommits(org: string): Promise<RepoCommit[]> {
+    const path = `/orgs/${seg("org", org)}/commits`;
+    const out: RepoCommit[] = [];
+    let after = 0;
+    for (;;) {
+      const body = (await this.ok(await this.request("read", "GET", `${path}?after=${after}`))) as {
+        commits?: unknown;
+      } | null;
+      if (!Array.isArray(body?.commits)) throw invalid("commits answered without commits");
+      const page = (body.commits as unknown[]).map(commit);
+      if (page.length === 0) return out;
+      out.push(...page);
+      const next = page[page.length - 1]!.seq;
+      if (next <= after) throw invalid("commits paging did not advance");
+      after = next;
+    }
+  }
+
   /** GET /orgs/:org/vehicles/:vehicle/access (read): who may do what to the vehicle now. */
   async vehicleAccess(org: string, vehicle: string): Promise<AccessEntry[]> {
     const path = `/orgs/${seg("org", org)}/vehicles/${seg("vehicle", vehicle)}/access`;
@@ -242,6 +280,29 @@ function writeResult(body: unknown): WriteResult {
     uri: b.uri,
     ...(typeof b.pending === "string" ? { pending: b.pending } : {}),
     ...(Array.isArray(b.reasons) ? { reasons: b.reasons as string[] } : {}),
+  };
+}
+
+function commit(body: unknown): RepoCommit {
+  const b = body as Record<string, unknown> | null;
+  if (
+    !Number.isSafeInteger(b?.seq) ||
+    typeof b?.op !== "string" ||
+    typeof b.collection !== "string" ||
+    typeof b.rkey !== "string" ||
+    typeof b.cid !== "string"
+  ) {
+    throw invalid("commit answered without seq, op, collection, rkey and cid");
+  }
+  return {
+    seq: b.seq as number,
+    op: b.op,
+    collection: b.collection,
+    rkey: b.rkey,
+    ...(b.record === undefined ? {} : { record: b.record }),
+    committedBy: String(b.committedBy ?? ""),
+    committedAt: String(b.committedAt ?? ""),
+    cid: b.cid,
   };
 }
 

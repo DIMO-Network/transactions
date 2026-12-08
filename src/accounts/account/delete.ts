@@ -3,6 +3,8 @@ import type { TurnkeyClient } from "@turnkey/http";
 import { authedFetch } from "../auth/fetch.js";
 import { requireScopes } from "../auth/scopes.js";
 import { serverNow, type Session } from "../auth/signin.js";
+import { listCars } from "../cars/cars.js";
+import type { CarsContext } from "../cars/index.js";
 import { normalizeUrl, type SdkConfig } from "../config.js";
 import { DID_RE, DID_SOURCE } from "../core/encoding.js";
 import {
@@ -13,10 +15,12 @@ import {
   type Operation,
   verifyOpSignature,
 } from "../core/index.js";
+import { ORG_HOST_SERVICE } from "../core/org-policy.js";
 import { type AuditEntry, type DirectoryClient, directoryFor } from "../directory/client.js";
 import {
   AccountSdkError,
   AccountsError,
+  CarsActiveError,
   HeadMovedError,
   NetworkError,
   PolicyError,
@@ -126,6 +130,14 @@ export interface DeleteAccountOptions {
   subOrganizationId: string;
   /** Required, no default. See deleteAccount for what each value risks. */
   deleteWithoutExport: boolean;
+  /**
+   * The person's cars context (a CarsContext will do; listCars needs its person, directory and
+   * org host). Required once the DID names a `dimo_org_host` (the person opened a repository, so
+   * may hold cars), else UsageError `cars_required`: deleteAccount lists the cars before anything
+   * is signed and throws CarsActiveError while any is active, since deleting the sub-org destroys
+   * the custody keys that are each car's only rotation keys.
+   */
+  cars?: Pick<CarsContext, "person" | "directory" | "orgHost">;
 }
 
 export interface ResumeDeleteOptions {
@@ -292,6 +304,23 @@ async function assertHoldsWallet(
 }
 
 /**
+ * CarsActiveError while the person holds an active car (listCars), before anything is signed.
+ * A DID that names no `dimo_org_host` never opened a repository, so it holds no car and needs no
+ * `cars`; one that does needs them, for this DID (UsageError `cars_required`).
+ */
+async function assertNoActiveCars(did: string, head: Operation, cars: DeleteAccountOptions["cars"]): Promise<void> {
+  if (!Object.hasOwn(head.services, ORG_HOST_SERVICE)) return;
+  if (!cars || cars.person !== did) {
+    throw new UsageError(
+      "cars_required",
+      `${did} has opened a repository, so it may hold cars: pass its cars context (person ${did}) as \`cars\``
+    );
+  }
+  const active = (await listCars(cars)).filter((c) => c.state === "active").map((c) => c.did);
+  if (active.length > 0) throw new CarsActiveError(active);
+}
+
+/**
  * Run right before DELETE /me, which destroys the wallet: the tombstone must still be able
  * to apply, or the DID would stay active with no wallet to deactivate it. Against the
  * verified log, the head must be the cid it was signed against (or already be this
@@ -349,7 +378,9 @@ async function submitTombstone(pending: PendingDeletion, directory: DirectoryCli
  * sign in with the wallet (`fragment: "wallet"`), not a device key.
  *
  * 0. check that `subOrganizationId` holds an Ethereum account with the wallet's address
- *    (TurnkeyError `sub_org_mismatch` otherwise, before anything is signed);
+ *    (TurnkeyError `sub_org_mismatch` otherwise, before anything is signed), and, for a DID
+ *    that opened a repository, that no car is active (`opts.cars`; CarsActiveError names them:
+ *    delete or sell each, then call deleteAccount again);
  * 1. sign the tombstone (once) against the verified head, with the wallet, while the
  *    sub-org that holds it still exists;
  * 2. re-read the verified head and stamp ACTIVITY_TYPE_DELETE_SUB_ORGANIZATION with
@@ -385,8 +416,9 @@ export async function deleteAccount(cfg: SdkConfig, opts: DeleteAccountOptions):
   if (!headOp.rotationKeys.includes(wallet.didKey)) {
     throw new PolicyError("rotation_locked", "wallet is not a rotation key of this DID");
   }
-  // 0. The sub-org must hold this wallet, before anything is signed.
+  // 0. The sub-org must hold this wallet, and no car may be active, before anything is signed.
   await assertHoldsWallet(opts.turnkeyWithUserStamper, opts.subOrganizationId, ethAddressFromDidKey(wallet.didKey));
+  await assertNoActiveCars(did, headOp, opts.cars);
   // 1. Sign, don't submit: the wallet lives in the sub-org step 3 deletes.
   const unsigned = buildTombstone(prevCid);
   const signedTombstone: Operation = {
