@@ -1,7 +1,9 @@
 import { DID_RE } from "../core/encoding.js";
 import { type CarGrant, decodeCarGrant, encodeCarGrant, READ_ABILITIES, type ReadAbility } from "../core/index.js";
-import { UsageError } from "../errors.js";
+import { DidNotFoundError, UsageError } from "../errors.js";
 import type { AccessEntry } from "../orghost/client.js";
+import { logState } from "./car-log.js";
+import { openingOf, VEHICLE_CONTROL } from "./cars.js";
 import type { CarsContext } from "./index.js";
 
 /** The collection of a person's grants. */
@@ -30,9 +32,11 @@ function did(what: string, v: unknown): string {
  * `to`, `vehicle` and each client must be DIDs, `to` is not the person (`self_share`), no client may be `to` (`client_is_grantee`: the
  * grantee exchanging the grant is the caller, never a client), `abilities` a non-empty list of READ_ABILITIES
  * (a live ability such as `command:lock` is refused), and `validTo` a valid Date after now. Repeated abilities are sent once, in first-seen order.
- * Validity starts a minute before now; the purpose defaults to "login". Then a `did:dimo` vehicle the
- * directory shows deactivated (deleted, soft or hard) is refused (`car_deleted`) before anything is
- * written. The record is created with `createRecord` (the host picks its key); `pending` is true when
+ * Validity starts a minute before now; the purpose defaults to "login". Then a `did:dimo` vehicle is
+ * checked on its verified audit log (never the unverified /control): one the log ends in a tombstone
+ * (deleted, soft or hard) is refused (`car_deleted`), and one whose current, final era the person's
+ * opening does not open (sold, or no opening of theirs) is refused (`car_not_controlled`), before anything is
+ * written. A DID the directory does not know (yet) is not refused here. The record is created with `createRecord` (the host picks its key); `pending` is true when
  * the host parked the write.
  */
 export async function shareCar(ctx: CarsContext, args: ShareCarArgs): Promise<{ uri: string; pending: boolean }> {
@@ -63,8 +67,25 @@ export async function shareCar(ctx: CarsContext, args: ShareCarArgs): Promise<{ 
     throw new UsageError("validity_invalid", "purpose must be a non-empty string when given");
   }
 
-  if (DID_RE.test(args.vehicle) && (await ctx.directory.control(args.vehicle))?.deactivated) {
-    throw new UsageError("car_deleted", `${args.vehicle} is deleted: it cannot be shared`);
+  if (DID_RE.test(args.vehicle)) {
+    let log;
+    try {
+      log = await ctx.directory.auditLog(args.vehicle);
+    } catch (err) {
+      if (!(err instanceof DidNotFoundError)) throw err;
+    }
+    if (log) {
+      if (log.at(-1)!.operation.type === "plc_tombstone") {
+        throw new UsageError("car_deleted", `${args.vehicle} is deleted: it cannot be shared`);
+      }
+      const rec = await ctx.orgHost.getRecord(ctx.person, VEHICLE_CONTROL, args.vehicle);
+      if (logState(log, rec ? openingOf(ctx.person, rec.record) : null) !== "active") {
+        throw new UsageError(
+          "car_not_controlled",
+          `${ctx.person} does not control ${args.vehicle} now: it cannot be shared`
+        );
+      }
+    }
   }
 
   const grant: CarGrant = {

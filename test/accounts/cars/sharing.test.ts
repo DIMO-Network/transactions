@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { carAccess, listShares, revokeShare, shareCar } from "../../../src/accounts/cars/index.js";
 import type { ReadAbility } from "../../../src/accounts/core/index.js";
 import { UsageError } from "../../../src/accounts/errors.js";
-import { VECTOR_CAR_SALT } from "../helpers.js";
+import { VECTOR_CAR_REVOKE_SINCE_SALT, VECTOR_CAR_SALT } from "../helpers.js";
 import { GRANTEE, makeCtx, NOW, PERSON, VECTOR_CAR, vectorCarCtx } from "./fakes.js";
 
 const VEH = "did:dimo:bbbbbbbbbbbbbbbbbbbbbbbb";
@@ -21,10 +21,35 @@ describe("shareCar and a deleted car", () => {
       expect(orgHost.createRecord).not.toHaveBeenCalled();
     }
   );
-  it("shares a live car (the directory's control state is read first)", async () => {
+  it("shares a live car (the verified log is read, not /control)", async () => {
     const { ctx, orgHost, directory } = await vectorCarCtx({ ops: ["car-genesis-k1-custody"], openings: [opening] });
     await shareCar(ctx, { ...base, vehicle: VECTOR_CAR });
-    expect(directory.control).toHaveBeenCalledWith(VECTOR_CAR);
+    expect(directory.auditLog).toHaveBeenCalledTimes(1);
+    expect(directory.control).not.toHaveBeenCalled();
+    expect(orgHost.createRecord).toHaveBeenCalledTimes(1);
+  });
+  it("refuses a sold car, before writing (car_not_controlled)", async () => {
+    const { ctx, orgHost } = await vectorCarCtx({
+      ops: ["car-genesis-k1-custody", "car-transfer"],
+      openings: [opening],
+    });
+    const err = await shareCar(ctx, { ...base, vehicle: VECTOR_CAR }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(UsageError);
+    expect((err as UsageError).code).toBe("car_not_controlled");
+    expect(orgHost.createRecord).not.toHaveBeenCalled();
+  });
+  it("refuses a car with no opening of the person's (car_not_controlled)", async () => {
+    const { ctx, orgHost } = await vectorCarCtx({ ops: ["car-genesis-k1-custody"] });
+    const err = await shareCar(ctx, { ...base, vehicle: VECTOR_CAR }).catch((e: unknown) => e);
+    expect((err as UsageError).code).toBe("car_not_controlled");
+    expect(orgHost.createRecord).not.toHaveBeenCalled();
+  });
+  it("shares a car after the person's own revoke_since: they control the new era", async () => {
+    const { ctx, orgHost } = await vectorCarCtx({
+      ops: ["car-genesis-k1-custody", "car-revoke-since"],
+      openings: [{ controller: PERSON, era: 1, salt: VECTOR_CAR_REVOKE_SINCE_SALT }],
+    });
+    await shareCar(ctx, { ...base, vehicle: VECTOR_CAR });
     expect(orgHost.createRecord).toHaveBeenCalledTimes(1);
   });
 });
