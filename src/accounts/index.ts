@@ -91,12 +91,14 @@ export { authedFetch } from "./auth/fetch.js";
 export { type Scope, type Session, signIn, type SignInOptions } from "./auth/signin.js";
 export {
   addCar,
+  blockingCars,
   carAccess,
   type CarDeleteIncompleteCode,
   CarDeleteIncompleteError,
   type CarDeletion,
   type CarEntry,
   type CarsContext,
+  type CarsGateContext,
   type CarState,
   DELEGATION,
   deleteCar,
@@ -140,6 +142,7 @@ export { verifyAuditLog } from "./directory/verify.js";
 export {
   AccountSdkError,
   AccountsError,
+  type ActiveCarReason,
   CarsActiveError,
   ClockSkewError,
   DeactivatedError,

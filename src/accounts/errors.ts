@@ -384,21 +384,40 @@ export class SoleOrgAdminError extends AccountsError {
 }
 
 /**
- * deleteAccount refused before signing anything: the person still controls live cars, which
- * would be stranded without the custody keys the account's sub-org holds (nobody could delete,
- * sell or revoke them again). `cars` lists their DIDs. Delete each with deleteCar (or sell it),
- * then call deleteAccount again. Sold, deleted and unfinished cars do not count.
+ * Why a car stops the account's deletion (CarsActiveError.reasons):
+ * - `controls`: the person controls it (their opening opens its final era): delete or sell it;
+ * - `holds_custody`: the account's sub-org holds the key that still controls it (a sale that
+ *   never rotated custody to the buyer, or the person's own revoke_since): deleting the sub-org
+ *   would leave the car with no key; delete it, or have its custody rotated, first;
+ * - `unconfirmed`: the directory does not know it yet (a mirror lags a fresh car by a few
+ *   seconds): retry shortly. One that stays unknown was never finished: finishCar, then delete it.
+ */
+export type ActiveCarReason = "controls" | "holds_custody" | "unconfirmed";
+
+/**
+ * deleteAccount (or resumeDelete) refused before signing or stamping anything: a car is still
+ * live, and deleting the account's sub-org destroys the custody keys that are each car's only
+ * rotation keys, so nobody could delete, sell or revoke it again. `cars` lists the blocking cars'
+ * DIDs and `reasons` why each blocks (ActiveCarReason). Deal with each, then call again.
+ * Deleted cars, and cars sold with their custody rotated to the buyer, do not block.
  */
 export class CarsActiveError extends AccountSdkError {
   declare readonly code: "cars_active";
   readonly cars: readonly string[];
-  constructor(cars: readonly string[]) {
+  readonly reasons: Readonly<Record<string, ActiveCarReason>>;
+  constructor(reasons: Readonly<Record<string, ActiveCarReason>>) {
+    const cars = Object.keys(reasons);
+    const list = cars.map((c) => `${c} (${reasons[c]})`).join(", ");
+    const retry = Object.values(reasons).includes("unconfirmed")
+      ? "; retry shortly for an unconfirmed car the directory does not show yet"
+      : "";
     super(
       "cars_active",
-      `the account still controls ${cars.length} active car${cars.length === 1 ? "" : "s"} (${cars.join(", ")}): delete or sell them first`
+      `the account still holds ${cars.length} live car${cars.length === 1 ? "" : "s"}: ${list}; delete them (or have their custody rotated) first${retry}`
     );
     this.name = "CarsActiveError";
-    this.cars = [...cars];
+    this.cars = cars;
+    this.reasons = { ...reasons };
   }
 }
 

@@ -39,7 +39,7 @@ import {
   TurnkeyError,
   UsageError,
 } from "../../../src/accounts/errors.js";
-import type { OrgHostClient } from "../../../src/accounts/orghost/client.js";
+import { type OrgHostClient, OrgHostError } from "../../../src/accounts/orghost/client.js";
 import { fakeOrgHost, HOST } from "../cars/fakes.js";
 import {
   cfgFor,
@@ -166,6 +166,7 @@ async function setup(
     dir,
     did,
     owner,
+    walletAccounts,
     wallet,
     accounts,
     fetchImpl,
@@ -894,41 +895,74 @@ describe("deleteAccount refuses while a car is active (CarsActiveError), before 
     ...op,
     sig: await key.sign(encodeSigningPayload(op)),
   });
+  const hex = (b: number) => b.toString(16).padStart(2, "0").repeat(32);
+  const BUYER_DID = "did:dimo:bbbbbbbbbbbbbbbbbbbbbbbb";
 
-  /** A car of `person`'s, live, deleted (soft or hard) or sold, with its opening. */
-  async function car(person: string, b: number, then: "live" | "soft" | "hard" | "sold") {
-    const custody = k1Signer(b.toString(16).padStart(2, "0").repeat(32));
+  type Then = "live" | "soft" | "hard" | "sold" | "sold-unrotated" | "revoked";
+  /**
+   * A car of `person`'s with custody key 0x<b>..., and the opening of era 0 their record holds:
+   * live; deleted (soft or hard); sold (the custody rotated to the buyer's key); sold without
+   * rotating the custody key; or put through the person's own revoke_since, which rotates custody
+   * to 0x<b+1>... and re-commits era 1 to them (their record still holds era 0's opening).
+   */
+  async function car(person: string, b: number, then: Then) {
+    const custody = k1Signer(hex(b));
+    const rotated = k1Signer(hex(b + 1));
     const opening = { controller: person, era: 0, salt: salt(b) };
     const genesis = buildCarGenesis({ custodyKey: custody.didKey, commitment: controlCommitment(opening) });
     const ops = [await sign(custody, genesis)];
     const prev = computeCid(ops[0]!);
+    const next = (over: Partial<UnsignedOperation>): UnsignedOperation => ({
+      type: "dimo_transfer",
+      rotationKeys: [custody.didKey],
+      verificationMethods: {},
+      alsoKnownAs: [],
+      services: {},
+      controlCommitment: controlCommitment({ controller: BUYER_DID, era: 1, salt: salt(b + 2) }),
+      effectiveAt: "2026-11-01T00:00:00Z",
+      prev,
+      ...over,
+    });
     if (then === "soft" || then === "hard") {
       ops.push(await sign(custody, buildCarTombstone(prev, new Date("2026-12-01T00:00:00Z"), then)));
     } else if (then === "sold") {
-      const buyer = { controller: "did:dimo:bbbbbbbbbbbbbbbbbbbbbbbb", era: 1, salt: salt(b + 1) };
-      const transfer: UnsignedOperation = {
-        type: "dimo_transfer",
-        rotationKeys: [k1Signer("99".repeat(32)).didKey],
-        verificationMethods: {},
-        alsoKnownAs: [],
-        services: {},
-        controlCommitment: controlCommitment(buyer),
-        effectiveAt: "2026-11-01T00:00:00Z",
-        prev,
-      };
-      ops.push(await sign(custody, transfer));
+      ops.push(await sign(custody, next({ rotationKeys: [k1Signer("99".repeat(32)).didKey] })));
+    } else if (then === "sold-unrotated") {
+      ops.push(await sign(custody, next({})));
+    } else if (then === "revoked") {
+      const era1 = { controller: person, era: 1, salt: salt(b + 3) };
+      ops.push(
+        await sign(
+          custody,
+          next({
+            type: "dimo_revoke_since",
+            rotationKeys: [rotated.didKey],
+            controlCommitment: controlCommitment(era1),
+            revokeSince: "2026-10-01T00:00:00Z",
+          })
+        )
+      );
     }
-    return { did: deriveDid(genesis), ops, opening };
+    return { did: deriveDid(genesis), ops, opening, custody, rotated };
   }
 
-  /** setup(), with the person's repository open (dimo_org_host on the head) and `cars` holding these cars. */
-  async function withCars(cars: { did: string; ops: Operation[] | null; opening: unknown }[]) {
+  type Car = { did: string; ops: Operation[] | null; opening: unknown };
+
+  /** setup(), with the person's repository open (dimo_org_host on the head), these cars, and keys in the sub-org. */
+  async function withCars(cars: Car[], subOrgKeys: ReturnType<typeof k1Signer>[] = []) {
     const s = await setup();
     await s.dir.append(s.did, s.owner, (head, cid) => buildPersonOrgHostUpdate(head, cid, HOST));
     const orgHost = fakeOrgHost([], { registered: true });
     for (const c of cars) {
       if (c.ops) s.dir.seed(c.did, c.ops);
       await orgHost.putRecord(s.did, VEHICLE_CONTROL, c.did, c.opening);
+    }
+    for (const [i, k] of subOrgKeys.entries()) {
+      s.walletAccounts[SUB]!.push({
+        addressFormat: "ADDRESS_FORMAT_ETHEREUM",
+        address: ethAddressFromDidKey(k.didKey),
+        path: `m/44'/60'/1'/0/${i}`,
+      });
     }
     const ctx = {
       person: s.did,
@@ -940,50 +974,90 @@ describe("deleteAccount refuses while a car is active (CarsActiveError), before 
     return { ...s, orgHost, ctx, withCarsArgs: args };
   }
 
-  it("an active car: CarsActiveError names it; nothing signed, stamped, sent or tombstoned", async () => {
-    const vectorCar = vector("car-genesis-k1-custody").did;
-    const s0 = await setup();
-    // The vector car's opening names the vector wallet's DID, which is this person's.
-    expect(s0.did).toBe(vector("genesis-wallet-only").did);
-    const soft = await car(s0.did, 0x41, "soft");
-    const s = await withCars([
-      {
-        did: vectorCar,
-        ops: [signedVector("car-genesis-k1-custody")],
-        opening: { controller: s0.did, era: 0, salt: VECTOR_CAR_SALT },
-      },
-      soft,
-    ]);
-    const err = await deleteAccount(...s.withCarsArgs()).catch((e: unknown) => e);
+  type S2 = Awaited<ReturnType<typeof withCars>>;
+  const refused = async (s: S2, p: Promise<unknown>) => {
+    const err = await p.catch((e: unknown) => e);
     expect(err).toBeInstanceOf(CarsActiveError);
     expect((err as CarsActiveError).code).toBe("cars_active");
-    expect((err as CarsActiveError).cars).toEqual([vectorCar]);
     expect(s.wallet.sign).not.toHaveBeenCalled();
     expect(s.stampDeleteSubOrganization).not.toHaveBeenCalled();
     expect(s.accounts).not.toHaveBeenCalled();
     expect(s.tombstoned()).toBe(false);
+    return err as CarsActiveError;
+  };
+
+  it("a car the person controls: CarsActiveError names it (controls); nothing signed, stamped, sent or tombstoned", async () => {
+    const vectorCar = vector("car-genesis-k1-custody").did;
+    const person = vector("genesis-wallet-only").did; // the vector car's opening names it, and setup()'s DID is it
+    const soft = await car(person, 0x41, "soft");
+    const s = await withCars([
+      {
+        did: vectorCar,
+        ops: [signedVector("car-genesis-k1-custody")],
+        opening: { controller: person, era: 0, salt: VECTOR_CAR_SALT },
+      },
+      soft,
+    ]);
+    expect(s.did).toBe(person);
+    const err = await refused(s, deleteAccount(...s.withCarsArgs()));
+    expect(err.cars).toEqual([vectorCar]);
+    expect(err.reasons).toEqual({ [vectorCar]: "controls" });
   });
 
-  it("only sold, deleted (soft and hard) and unfinished cars: the deletion goes ahead", async () => {
+  it("after the person's own revoke_since (their record still opens only era 0): the rotated key is in the sub-org, so it blocks (holds_custody)", async () => {
+    const s0 = await setup();
+    const revoked = await car(s0.did, 0x31, "revoked");
+    const s = await withCars([revoked], [revoked.custody, revoked.rotated]);
+    const err = await refused(s, deleteAccount(...s.withCarsArgs()));
+    expect(err.reasons).toEqual({ [revoked.did]: "holds_custody" });
+  });
+
+  it("a sale that never rotated the custody key to the buyer blocks: the sub-org holds the key that still controls the car", async () => {
+    const s0 = await setup();
+    const unrotated = await car(s0.did, 0x35, "sold-unrotated");
+    const s = await withCars([unrotated], [unrotated.custody]);
+    const err = await refused(s, deleteAccount(...s.withCarsArgs()));
+    expect(err.reasons).toEqual({ [unrotated.did]: "holds_custody" });
+  });
+
+  it("only sold (custody rotated to the buyer) and deleted (soft and hard) cars: the deletion goes ahead", async () => {
     const s0 = await setup();
     const sold = await car(s0.did, 0x51, "sold");
     const soft = await car(s0.did, 0x53, "soft");
     const hard = await car(s0.did, 0x55, "hard");
-    const unfinished = await car(s0.did, 0x57, "live");
-    const s = await withCars([sold, soft, hard, { ...unfinished, ops: null }]);
+    const s = await withCars([sold, soft, hard], [sold.custody, soft.custody, hard.custody]);
     const res = await deleteAccount(...s.withCarsArgs());
     expect(res.stepsDone).toEqual(["accounts", "tombstone"]);
     expect(s.orgHost.listRecords).toHaveBeenCalledWith(s.did, VEHICLE_CONTROL);
     expect(s.tombstoned()).toBe(true);
   });
 
-  it("a live car under an opening that is not the person's does not block; the check runs before the wallet signs", async () => {
+  it("a car the directory does not know (yet: a mirror lags a fresh car by seconds) blocks as unconfirmed: retry", async () => {
+    const s0 = await setup();
+    const fresh = await car(s0.did, 0x57, "live");
+    const s = await withCars([{ ...fresh, ops: null }]);
+    const err = await refused(s, deleteAccount(...s.withCarsArgs()));
+    expect(err.reasons).toEqual({ [fresh.did]: "unconfirmed" });
+    expect(err.message).toMatch(/retry/i);
+  });
+
+  it("reads the verified audit log, never /control: a mirror that says deactivated cannot open the gate", async () => {
+    const s0 = await setup();
+    const live = await car(s0.did, 0x59, "live");
+    const s = await withCars([live]);
+    s.dir.controlTamper = (state) => ({ ...state, deactivated: true });
+    const err = await refused(s, deleteAccount(...s.withCarsArgs()));
+    expect(err.reasons).toEqual({ [live.did]: "controls" });
+    expect(s.fetchImpl.mock.calls.some(([u]) => String(u).endsWith("/control"))).toBe(false);
+  });
+
+  it("a live car under an opening that is not the person's, with no key in the sub-org, does not block; the gate runs before the wallet signs", async () => {
     const theirs = await car("did:dimo:cccccccccccccccccccccccc", 0x61, "live");
     const s = await withCars([theirs]);
     await deleteAccount(...s.withCarsArgs());
-    // "resolve" is the router's label for a GET other than the audit log: here, the car's /control.
-    expect(s.order.indexOf("resolve")).toBeGreaterThan(s.order.indexOf("wallets"));
-    expect(s.order.indexOf("resolve")).toBeLessThan(s.order.indexOf("sign"));
+    const firstCarRead = s.order.findIndex((x, i) => x === "audit" && i > s.order.indexOf("wallets"));
+    expect(firstCarRead).toBeGreaterThan(-1);
+    expect(firstCarRead).toBeLessThan(s.order.indexOf("sign"));
   });
 
   it("a DID with a repository and no cars context (or one for another person): UsageError cars_required, nothing signed", async () => {
@@ -997,14 +1071,133 @@ describe("deleteAccount refuses while a car is active (CarsActiveError), before 
     expect(s.accounts).not.toHaveBeenCalled();
   });
 
-  it("a DID that never opened a repository holds no car: no cars context needed, and none is read", async () => {
+  it("any entry of the verified log naming dimo_org_host needs cars, though the head has dropped it", async () => {
+    const s = await withCars([]);
+    await s.dir.append(s.did, s.owner, (head, cid) => ({ ...head, services: {}, prev: cid }));
+    const err = await deleteAccount(...s.withCarsArgs({ cars: undefined })).catch((e: unknown) => e);
+    expect((err as UsageError).code).toBe("cars_required");
+    expect(s.wallet.sign).not.toHaveBeenCalled();
+  });
+
+  it("cars passed for a DID that never opened a repository: the gate still runs; the host's 404 for an unknown org means no cars", async () => {
     const s = await setup();
     const orgHost = fakeOrgHost([]);
+    orgHost.listRecords.mockRejectedValueOnce(new OrgHostError(404, "not found"));
     const res = await deleteAccount(s.cfg, {
       ...s.args()[1],
       cars: { person: s.did, directory: new DirectoryClient(s.dir.base), orgHost: orgHost as unknown as OrgHostClient },
     });
+    expect(orgHost.listRecords).toHaveBeenCalledTimes(1);
     expect(res.stepsDone).toEqual(["accounts", "tombstone"]);
-    expect(orgHost.listRecords).not.toHaveBeenCalled();
+  });
+
+  it("a DID that never opened a repository and passes no cars: no gate (unchanged)", async () => {
+    const s = await setup();
+    const res = await deleteAccount(...s.args());
+    expect(res.stepsDone).toEqual(["accounts", "tombstone"]);
+  });
+
+  describe("resumeDelete runs the gate again before it stamps", () => {
+    async function pendingWithCars(cars: Car[] = [], keys: ReturnType<typeof k1Signer>[] = []) {
+      const s = await withCars(cars, keys);
+      s.accounts.mockImplementation(async () => {
+        throw new TypeError("offline");
+      });
+      const err = await deleteAccount(...s.withCarsArgs()).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(DeleteIncompleteError);
+      const pending = (err as DeleteIncompleteError).pending;
+      expect(pending.stepsDone).toEqual([]);
+      s.accounts.mockReset();
+      s.accounts.mockImplementation(async () => new Response(null, { status: 204 }));
+      s.stampDeleteSubOrganization.mockClear();
+      s.wallet.sign.mockClear();
+      s.order.length = 0;
+      return { ...s, pending };
+    }
+
+    it("a car added between deleteAccount and resumeDelete: CarsActiveError before any stamp", async () => {
+      const s = await pendingWithCars();
+      const added = await car(s.did, 0x71, "live");
+      s.dir.seed(added.did, added.ops);
+      await s.orgHost.putRecord(s.did, VEHICLE_CONTROL, added.did, added.opening);
+      const err = await resumeDelete(s.cfg, s.pending, {
+        session: s.session,
+        turnkeyWithUserStamper: s.turnkey,
+        cars: s.ctx,
+      }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(CarsActiveError);
+      expect((err as CarsActiveError).cars).toEqual([added.did]);
+      expect(s.stampDeleteSubOrganization).not.toHaveBeenCalled();
+      expect(s.accounts).not.toHaveBeenCalled();
+      expect(s.tombstoned()).toBe(false);
+    });
+
+    it("a car received by transfer whose custody key is in the sub-org also blocks the resume", async () => {
+      const s = await pendingWithCars();
+      const received = await car("did:dimo:eeeeeeeeeeeeeeeeeeeeeeee", 0x73, "sold-unrotated");
+      s.dir.seed(received.did, received.ops);
+      await s.orgHost.putRecord(s.did, VEHICLE_CONTROL, received.did, received.opening);
+      s.walletAccounts[SUB]!.push({
+        addressFormat: "ADDRESS_FORMAT_ETHEREUM",
+        address: ethAddressFromDidKey(received.custody.didKey),
+        path: "m/44'/60'/1'/0/0",
+      });
+      const err = await resumeDelete(s.cfg, s.pending, {
+        session: s.session,
+        turnkeyWithUserStamper: s.turnkey,
+        cars: s.ctx,
+      }).catch((e: unknown) => e);
+      expect((err as CarsActiveError).reasons).toEqual({ [received.did]: "holds_custody" });
+      expect(s.stampDeleteSubOrganization).not.toHaveBeenCalled();
+    });
+
+    it("without cars for a DID with a repository: UsageError cars_required, nothing stamped", async () => {
+      const s = await pendingWithCars();
+      const err = await resumeDelete(s.cfg, s.pending, {
+        session: s.session,
+        turnkeyWithUserStamper: s.turnkey,
+      }).catch((e: unknown) => e);
+      expect((err as UsageError).code).toBe("cars_required");
+      expect(s.stampDeleteSubOrganization).not.toHaveBeenCalled();
+    });
+
+    it("no active car: resumeDelete finishes, and reads the sub-org only if a car needs the custody check", async () => {
+      const s0 = await setup();
+      const soft = await car(s0.did, 0x75, "soft");
+      const s = await pendingWithCars([soft]);
+      s.getWalletAccounts.mockClear();
+      const done = await resumeDelete(s.cfg, s.pending, {
+        session: s.session,
+        turnkeyWithUserStamper: s.turnkey,
+        cars: s.ctx,
+      });
+      expect(done.stepsDone).toEqual(["accounts", "tombstone"]);
+      expect(s.getWalletAccounts).not.toHaveBeenCalled();
+    });
+
+    it("a car that needs the custody check and a sub-org that cannot be read: the resume fails closed, nothing stamped", async () => {
+      const s = await pendingWithCars();
+      const theirs = await car("did:dimo:eeeeeeeeeeeeeeeeeeeeeeee", 0x77, "live");
+      s.dir.seed(theirs.did, theirs.ops);
+      await s.orgHost.putRecord(s.did, VEHICLE_CONTROL, theirs.did, theirs.opening);
+      s.getWalletAccounts.mockRejectedValueOnce(new Error("turnkey unavailable"));
+      await expect(
+        resumeDelete(s.cfg, s.pending, { session: s.session, turnkeyWithUserStamper: s.turnkey, cars: s.ctx })
+      ).rejects.toThrow("turnkey unavailable");
+      expect(s.stampDeleteSubOrganization).not.toHaveBeenCalled();
+      expect(s.accounts).not.toHaveBeenCalled();
+    });
+
+    it("once accounts is done the resume only submits the tombstone: no gate", async () => {
+      const s = await withCars([]);
+      s.dir.beforeSubmit = () => json({ error: "bad gateway" }, 502);
+      const err = await deleteAccount(...s.withCarsArgs()).catch((e: unknown) => e);
+      const pending = (err as DeleteIncompleteError).pending;
+      expect(pending.stepsDone).toEqual(["accounts"]);
+      s.dir.beforeSubmit = undefined;
+      s.orgHost.listRecords.mockClear();
+      await expect(resumeDelete(s.cfg, pending, {})).resolves.toMatchObject({ stepsDone: ["accounts", "tombstone"] });
+      expect(s.orgHost.listRecords).not.toHaveBeenCalled();
+    });
   });
 });

@@ -3,8 +3,7 @@ import type { TurnkeyClient } from "@turnkey/http";
 import { authedFetch } from "../auth/fetch.js";
 import { requireScopes } from "../auth/scopes.js";
 import { serverNow, type Session } from "../auth/signin.js";
-import { listCars } from "../cars/cars.js";
-import type { CarsContext } from "../cars/index.js";
+import { blockingCars, type CarsGateContext } from "../cars/gate.js";
 import { normalizeUrl, type SdkConfig } from "../config.js";
 import { DID_RE, DID_SOURCE } from "../core/encoding.js";
 import {
@@ -21,6 +20,7 @@ import {
   AccountSdkError,
   AccountsError,
   CarsActiveError,
+  DeactivatedError,
   HeadMovedError,
   NetworkError,
   PolicyError,
@@ -29,7 +29,7 @@ import {
   UsageError,
 } from "../errors.js";
 import type { Signer } from "../signers/types.js";
-import { listWalletAccounts } from "../signers/wallet-accounts.js";
+import { listWalletAccounts, type WalletAccount } from "../signers/wallet-accounts.js";
 import { isObject } from "./response.js";
 import type { StampedRequest } from "./session-account.js";
 
@@ -131,13 +131,15 @@ export interface DeleteAccountOptions {
   /** Required, no default. See deleteAccount for what each value risks. */
   deleteWithoutExport: boolean;
   /**
-   * The person's cars context (a CarsContext will do; listCars needs its person, directory and
-   * org host). Required once the DID names a `dimo_org_host` (the person opened a repository, so
-   * may hold cars), else UsageError `cars_required`: deleteAccount lists the cars before anything
-   * is signed and throws CarsActiveError while any is active, since deleting the sub-org destroys
-   * the custody keys that are each car's only rotation keys.
+   * The person's cars context (a CarsContext will do: the gate reads its person, directory and
+   * org host). Required once any entry of the DID's verified log names a `dimo_org_host` (the
+   * person opened a repository, so may hold cars), else UsageError `cars_required`; whenever it is
+   * passed, the gate runs. Before anything is signed, deleteAccount throws CarsActiveError while a
+   * car blocks (see blockingCars: one the person controls, one whose rotation key the sub-org
+   * holds, or one the directory does not show yet), since deleting the sub-org destroys the
+   * custody keys that are each car's only rotation keys.
    */
-  cars?: Pick<CarsContext, "person" | "directory" | "orgHost">;
+  cars?: CarsGateContext;
 }
 
 export interface ResumeDeleteOptions {
@@ -153,6 +155,12 @@ export interface ResumeDeleteOptions {
    * deleteAccount, to stamp a fresh DELETE_SUB_ORGANIZATION.
    */
   turnkeyWithUserStamper?: TurnkeyClient;
+  /**
+   * Needed when stepsDone lacks "accounts", in the same cases as deleteAccount's `cars`: the
+   * gate runs again before the fresh stamp, so a car added or received since deleteAccount
+   * stops the deletion (CarsActiveError) before the sub-org that holds its custody key goes.
+   */
+  cars?: CarsGateContext;
 }
 
 /** Every DID a text names, whole (not the start of a longer token). */
@@ -286,12 +294,7 @@ const sameAddress = (a: string, b: string): boolean => a.toLowerCase() === b.toL
  * the wallet's address. A wrong subOrganizationId is caught here, before anything is signed,
  * rather than as accounts' 400 after the tombstone is.
  */
-async function assertHoldsWallet(
-  turnkey: TurnkeyClient,
-  subOrganizationId: string,
-  walletAddress: string
-): Promise<void> {
-  const accounts = await listWalletAccounts(turnkey, subOrganizationId);
+function assertHoldsWallet(accounts: readonly WalletAccount[], subOrganizationId: string, walletAddress: string): void {
   const holds = accounts.some(
     (a) => a.addressFormat === "ADDRESS_FORMAT_ETHEREUM" && sameAddress(a.address, walletAddress)
   );
@@ -303,21 +306,33 @@ async function assertHoldsWallet(
   }
 }
 
+/** The lowercase Ethereum addresses of a sub-org's accounts: the keys deleting it destroys. */
+const ethAddresses = (accounts: readonly WalletAccount[]): ReadonlySet<string> =>
+  new Set(accounts.filter((a) => a.addressFormat === "ADDRESS_FORMAT_ETHEREUM").map((a) => a.address.toLowerCase()));
+
 /**
- * CarsActiveError while the person holds an active car (listCars), before anything is signed.
- * A DID that names no `dimo_org_host` never opened a repository, so it holds no car and needs no
- * `cars`; one that does needs them, for this DID (UsageError `cars_required`).
+ * CarsActiveError while a car blocks (blockingCars), before anything is signed or stamped. A DID
+ * whose verified log never named a `dimo_org_host` never opened a repository, so holds no car and
+ * needs no `cars`; one that did needs them, for this DID (UsageError `cars_required`). Whenever
+ * `cars` is passed the gate runs. `custody` lists the sub-org's Ethereum addresses; it is called
+ * only when a car's opening does not settle it.
  */
-async function assertNoActiveCars(did: string, head: Operation, cars: DeleteAccountOptions["cars"]): Promise<void> {
-  if (!Object.hasOwn(head.services, ORG_HOST_SERVICE)) return;
+async function assertNoActiveCars(
+  did: string,
+  log: readonly AuditEntry[],
+  cars: CarsGateContext | undefined,
+  custody: () => Promise<ReadonlySet<string>>
+): Promise<void> {
+  const repository = log.some((e) => Object.hasOwn(e.operation.services, ORG_HOST_SERVICE));
+  if (!repository && cars === undefined) return;
   if (!cars || cars.person !== did) {
     throw new UsageError(
       "cars_required",
       `${did} has opened a repository, so it may hold cars: pass its cars context (person ${did}) as \`cars\``
     );
   }
-  const active = (await listCars(cars)).filter((c) => c.state === "active").map((c) => c.did);
-  if (active.length > 0) throw new CarsActiveError(active);
+  const blocking = await blockingCars(cars, custody, { repository });
+  if (Object.keys(blocking).length > 0) throw new CarsActiveError(blocking);
 }
 
 /**
@@ -327,7 +342,7 @@ async function assertNoActiveCars(did: string, head: Operation, cars: DeleteAcco
  * tombstone), else DeleteHeadMovedError; and its signature must verify under a rotation key
  * of that state, else DeleteIncompleteError `tombstone_signature_invalid`.
  */
-async function assertTombstoneCanApply(pending: PendingDeletion, directory: DirectoryClient): Promise<void> {
+async function assertTombstoneCanApply(pending: PendingDeletion, directory: DirectoryClient): Promise<AuditEntry[]> {
   let log: AuditEntry[];
   try {
     log = await directory.auditLog(pending.did);
@@ -352,6 +367,7 @@ async function assertTombstoneCanApply(pending: PendingDeletion, directory: Dire
       "tombstone_signature_invalid"
     );
   }
+  return log;
 }
 
 /** Submit the tombstone, unless stepsDone records it. Never calls accounts or Turnkey, and never signs. */
@@ -379,8 +395,8 @@ async function submitTombstone(pending: PendingDeletion, directory: DirectoryCli
  *
  * 0. check that `subOrganizationId` holds an Ethereum account with the wallet's address
  *    (TurnkeyError `sub_org_mismatch` otherwise, before anything is signed), and, for a DID
- *    that opened a repository, that no car is active (`opts.cars`; CarsActiveError names them:
- *    delete or sell each, then call deleteAccount again);
+ *    that opened a repository (or whenever `opts.cars` is passed), that no car blocks
+ *    (CarsActiveError names them, with why: deal with each, then call deleteAccount again);
  * 1. sign the tombstone (once) against the verified head, with the wallet, while the
  *    sub-org that holds it still exists;
  * 2. re-read the verified head and stamp ACTIVITY_TYPE_DELETE_SUB_ORGANIZATION with
@@ -412,13 +428,16 @@ export async function deleteAccount(cfg: SdkConfig, opts: DeleteAccountOptions):
   requireScopes(session, ["approve"], "account deletion");
   const directory = directoryFor(cfg, opts.directory);
   const did = session.did;
-  const { cid: prevCid, op: headOp } = await directory.head(did);
+  const log = await directory.auditLog(did);
+  const { cid: prevCid, operation: headOp } = log.at(-1)!;
+  if (headOp.type === "plc_tombstone") throw new DeactivatedError(did);
   if (!headOp.rotationKeys.includes(wallet.didKey)) {
     throw new PolicyError("rotation_locked", "wallet is not a rotation key of this DID");
   }
-  // 0. The sub-org must hold this wallet, and no car may be active, before anything is signed.
-  await assertHoldsWallet(opts.turnkeyWithUserStamper, opts.subOrganizationId, ethAddressFromDidKey(wallet.didKey));
-  await assertNoActiveCars(did, headOp, opts.cars);
+  // 0. The sub-org must hold this wallet, and no car may block, before anything is signed.
+  const accounts = await listWalletAccounts(opts.turnkeyWithUserStamper, opts.subOrganizationId);
+  assertHoldsWallet(accounts, opts.subOrganizationId, ethAddressFromDidKey(wallet.didKey));
+  await assertNoActiveCars(did, log, opts.cars, async () => ethAddresses(accounts));
   // 1. Sign, don't submit: the wallet lives in the sub-org step 3 deletes.
   const unsigned = buildTombstone(prevCid);
   const signedTombstone: Operation = {
@@ -446,8 +465,10 @@ export async function deleteAccount(cfg: SdkConfig, opts: DeleteAccountOptions):
  *
  * While stepsDone lacks "accounts" it needs `opts.session` (for pending.did, scope
  * `approve`) and `opts.turnkeyWithUserStamper`, else UsageError `session_required` (calling
- * deleteAccount again also works). It re-reads the verified head (DeleteHeadMovedError if it
- * moved, `tombstone_signature_invalid` if the stored tombstone does not verify), stamps a
+ * deleteAccount again also works), and `opts.cars` as deleteAccount does. It re-reads the
+ * verified head (DeleteHeadMovedError if it moved, `tombstone_signature_invalid` if the stored
+ * tombstone does not verify), runs the car gate again (CarsActiveError for a car added or
+ * received since; the sub-org is read only if a car needs the custody check), stamps a
  * fresh DELETE_SUB_ORGANIZATION (a stamp is good for an hour) and sends DELETE /me again,
  * with deleteAccount's answers: a retry after a lost 204 is a 204 too, since accounts finds
  * the sub-org already gone. SoleOrgAdminError and AccountsError leave `pending` as it was.
@@ -469,7 +490,11 @@ export async function resumeDelete(
       );
     }
     requireScopes(session, ["approve"], "account deletion");
-    await assertTombstoneCanApply(state, directory);
+    const log = await assertTombstoneCanApply(state, directory);
+    const subOrg = state.subOrganizationId;
+    await assertNoActiveCars(pending.did, log, opts.cars, async () =>
+      ethAddresses(await listWalletAccounts(turnkeyWithUserStamper, subOrg))
+    );
     state = await forgetAccount(cfg, session, turnkeyWithUserStamper, state);
   }
   return submitTombstone(state, directory);

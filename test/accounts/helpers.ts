@@ -187,6 +187,8 @@ export class FakeDirectory {
   readonly logs = new Map<string, LogEntry[]>();
   /** Rewrites the audit log returned by reads (the stored log is untouched). */
   tamper?: (entries: LogEntry[]) => unknown;
+  /** Rewrites the control state /control answers (the log is untouched): a mirror that lies. */
+  controlTamper?: (state: Record<string, unknown>) => unknown;
   /** Called before each submit is applied; may return a response to send instead. */
   beforeSubmit?: (did: string, op: Operation) => Response | undefined;
   readonly submitted: Operation[] = [];
@@ -245,12 +247,11 @@ export class FakeDirectory {
     }
     if (rest.endsWith("/control")) {
       if (!log) return json({ error: "DID not found" }, 404);
-      return json(
-        resolveControl(
-          did,
-          log.map((e) => e.operation)
-        )
+      const state = resolveControl(
+        did,
+        log.map((e) => e.operation)
       );
+      return json(this.controlTamper ? this.controlTamper(state) : state);
     }
     if ((init.method ?? "GET") === "POST") {
       const op = JSON.parse(init.body as string) as Operation;

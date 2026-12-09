@@ -524,6 +524,17 @@ describe("car logs (controlCommitment, effectiveAt, revokeSince and the car op t
     await integrity(c.auditLog(did), /is not the operation's cid/);
   });
 
+  it("refuses a transfer re-signed by a key that is not the seller's custody key, with a recomputed cid", async () => {
+    const did = vector("car-genesis-k1-custody").did;
+    const forged = { ...vector("car-transfer").unsigned, effectiveAt: "2026-05-01T00:00:00Z" };
+    const buyer = k1Signer("77".repeat(32)); // the buyer's own key: a rotation key only after the transfer
+    const op = { ...forged, sig: await buyer.sign(encodeSigningPayload(forged)) };
+    const entry = (o: Operation) => ({ did, cid: computeCid(o), operation: o, createdAt: "t" });
+    expect(() => verifyAuditLog(did, [entry(signedVector("car-genesis-k1-custody")), entry(op)])).toThrow(
+      /audit entry 1: signature does not verify under the previous state's rotation keys/
+    );
+  });
+
   it("refuses a tampered marker even with a recomputed cid: the custody key never signed it", async () => {
     const { c, dir, did } = carClient("genesis-soft");
     dir.tamper = (entries) => {
