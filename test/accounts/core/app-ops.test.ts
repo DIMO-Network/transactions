@@ -276,3 +276,124 @@ describe("buildAppUpdate on a DID with no profile yet", () => {
     expect(policyCode(() => update(byName("tombstone")))).toBe("app_profile_invalid");
   });
 });
+
+describe("buildAppUpdate repairs a profile that breaks the rules", () => {
+  const app = (services: UnsignedOperation["services"], over: Partial<UnsignedOperation> = {}): UnsignedOperation => ({
+    type: "plc_operation",
+    rotationKeys: [K1],
+    verificationMethods: { signing: K1 },
+    alsoKnownAs: [],
+    services,
+    prev: null,
+    ...over,
+  });
+  const NAME = { type: "DimoApp", endpoint: "Fleet Example" };
+  const uri = (endpoint: string) => ({ type: "DimoRedirectUri", endpoint });
+  const update = (op: UnsignedOperation, changes: Parameters<typeof buildAppUpdate>[1]) =>
+    buildAppUpdate({ cid: computeCid(op), op }, changes);
+  const message = (fn: () => unknown): string => {
+    try {
+      fn();
+    } catch (e) {
+      expect(e).toBeInstanceOf(PolicyError);
+      return (e as PolicyError).message;
+    }
+    return "";
+  };
+
+  it("repairs an invalid name", () => {
+    const head = app({
+      dimo_app: { type: "DimoApp", endpoint: "  " },
+      dimo_redirect_1: uri("https://fleet.example/cb"),
+    });
+    const op = update(head, { name: "Fleet Example" });
+    expect(appProfile(op)).toEqual({ name: "Fleet Example", redirectUris: ["https://fleet.example/cb"] });
+  });
+
+  it("repairs a bad redirect, keeping the name", () => {
+    const head = app({ dimo_app: NAME, dimo_redirect_1: uri("https://Fleet.example/cb") });
+    const op = update(head, { redirectUris: ["https://fleet.example/cb"] });
+    expect(appProfile(op)).toEqual({ name: "Fleet Example", redirectUris: ["https://fleet.example/cb"] });
+  });
+
+  it("repairs a bad redirect by clearing them", () => {
+    const head = app({ dimo_app: NAME, dimo_redirect_1: uri("https://fleet.example:99999/cb") });
+    expect(appProfile(update(head, { redirectUris: [] }))).toEqual({ name: "Fleet Example", redirectUris: [] });
+  });
+
+  it("repairs a head with redirects and no dimo_app", () => {
+    const head = app({ dimo_redirect_1: uri("https://fleet.example/cb") });
+    expect(appProfile(update(head, { name: "Fleet Example" }))!.name).toBe("Fleet Example");
+  });
+
+  it("asks for a name when the current one is invalid and none is given", () => {
+    const head = app({ dimo_app: { type: "DimoApp", endpoint: "" }, dimo_redirect_1: uri("https://fleet.example/cb") });
+    expect(policyCode(() => update(head, {}))).toBe("app_profile_invalid");
+    expect(policyCode(() => update(head, { redirectUris: [] }))).toBe("app_profile_invalid");
+    expect(message(() => update(head, { redirectUris: [] }))).toMatch(/name/);
+    const noName = app({ dimo_redirect_1: uri("https://fleet.example/cb") });
+    expect(message(() => update(noName, {}))).toMatch(/name/);
+  });
+
+  it("asks for redirects (or an explicit clear) when a current one is invalid and none are given", () => {
+    for (const bad of ["https://fleet.example/cb#frag", "https://exa<mple.com/", "https://fleet.example:99999/"]) {
+      const head = app({ dimo_app: NAME, dimo_redirect_1: uri("https://fleet.example/ok"), dimo_redirect_2: uri(bad) });
+      expect(
+        policyCode(() => update(head, {})),
+        bad
+      ).toBe("app_profile_invalid");
+      expect(
+        policyCode(() => update(head, { name: "Renamed" })),
+        bad
+      ).toBe("app_profile_invalid");
+      expect(
+        message(() => update(head, { name: "Renamed" })),
+        bad
+      ).toMatch(/redirect/);
+    }
+  });
+
+  it("asks for redirects when two current ones are the same", () => {
+    const head = app({
+      dimo_app: NAME,
+      dimo_redirect_1: uri("https://a.example/"),
+      dimo_redirect_2: uri("https://a.example/"),
+    });
+    expect(message(() => update(head, {}))).toMatch(/redirect/);
+  });
+
+  it("still validates the new profile", () => {
+    const head = app({ dimo_app: { type: "DimoApp", endpoint: "" } });
+    expect(policyCode(() => update(head, { name: "" }))).toBe("app_profile_invalid");
+    expect(policyCode(() => update(head, { name: "Ok", redirectUris: ["https://Bad.example/"] }))).toBe(
+      "app_profile_invalid"
+    );
+  });
+
+  it("keeps a valid profile as it is", () => {
+    const head = app({ dimo_app: NAME, dimo_redirect_1: uri("https://fleet.example/cb") });
+    expect(update(head, {})).toEqual({ ...head, prev: computeCid(head) });
+  });
+
+  it("still refuses a controlled head, even with an app profile", () => {
+    const controlCommitment = byName("car-genesis-k1-custody").controlCommitment!;
+    const head = app({ dimo_app: { type: "DimoApp", endpoint: "" } }, { controlCommitment });
+    expect(policyCode(() => update(head, { name: "Fleet Example" }))).toBe("services_not_allowed");
+  });
+
+  it("treats a head with app services as an app even with a #wallet or #dimo_org key", () => {
+    const head = app(
+      { dimo_app: { type: "DimoApp", endpoint: "" } },
+      { verificationMethods: { signing: K1, wallet: WALLET, dimo_org: WALLET } }
+    );
+    const op = update(head, { name: "Fleet Example" });
+    expect(op.verificationMethods).toEqual(head.verificationMethods);
+    expect(appProfile(op)!.name).toBe("Fleet Example");
+  });
+
+  it("still refuses a head with other services and no app service", () => {
+    expect(policyCode(() => update(app({ other: { type: "X", endpoint: "y" } }), { name: "A" }))).toBe(
+      "app_profile_invalid"
+    );
+  });
+});

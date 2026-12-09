@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+
 import { validateRedirectUri } from "../../../src/accounts/core/index.js";
 import vectors from "../../fixtures/redirect-uris.json";
 

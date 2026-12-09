@@ -6,6 +6,8 @@ import {
   MAX_REDIRECT_URIS,
   REDIRECT_SERVICE_TYPE,
   redirectServiceId,
+  validateAppName,
+  validateRedirectUri,
 } from "./app-policy.js";
 import { PolicyError } from "./errors.js";
 import type { UnsignedOperation } from "./types.js";
@@ -52,24 +54,28 @@ export function buildAppGenesis(args: {
   return op;
 }
 
+const hasAppService = (head: UnsignedOperation): boolean =>
+  Object.keys(head.services).some((id) => id === APP_SERVICE_ID || isRedirectServiceId(id));
+
 /**
- * A head that may take an app profile: an app already (it satisfies assertAppDid), or a plain
- * DID that is not a car, a person or an org, so a plc_operation with no control commitment,
- * no services at all, and no `#wallet` (a person's) or `#dimo_org` (an org's, or a person's
- * repository) key. Anything else is PolicyError: `services_not_allowed` for a car,
- * `app_profile_invalid` otherwise.
+ * Classifies a head without validating its current profile, so a profile that breaks the rules
+ * can be repaired. An app: a plc_operation with no control commitment and at least one app
+ * service (`dimo_app` or `dimo_redirect_<n>`) of any validity; other keys and services may sit
+ * beside it. A plain DID: a plc_operation with no control commitment, no services at all and
+ * no `#wallet` or `#dimo_org` key. Anything else is PolicyError:
+ * `services_not_allowed` for a car, `app_profile_invalid` otherwise.
  */
 function assertAppHead(head: UnsignedOperation): void {
-  if (Object.hasOwn(head.services, APP_SERVICE_ID)) {
-    assertAppDid(head);
-    return;
-  }
   if (head.type !== "plc_operation") {
     throw new PolicyError("app_profile_invalid", "a deactivated DID cannot take an app profile");
   }
   if (head.controlCommitment !== undefined) {
     throw new PolicyError("services_not_allowed", "a controlled DID cannot carry an app profile");
   }
+  // An app head keeps the app-DID policy as it is (other keys and services may sit beside the
+  // profile; assertAppDid checks the keys on the result). Only a plain DID must carry no
+  // #wallet or #dimo_org, which would make it a person's or an org's.
+  if (hasAppService(head)) return;
   for (const fragment of ["wallet", "dimo_org"]) {
     if (Object.hasOwn(head.verificationMethods, fragment)) {
       throw new PolicyError(
@@ -83,15 +89,42 @@ function assertAppHead(head: UnsignedOperation): void {
   }
 }
 
+/** The head's own name, or why it cannot be kept. */
+function keptNameError(head: UnsignedOperation): string | null {
+  const name = head.services[APP_SERVICE_ID];
+  if (name === undefined) return "the app has no name; pass a name";
+  if (name.type !== APP_SERVICE_TYPE) return `the app's ${APP_SERVICE_ID} service has the wrong type; pass a name`;
+  const why = validateAppName(name.endpoint);
+  return why === null ? null : `the app's current name is invalid (${why}); pass a name`;
+}
+
+/** The head's own redirect URIs, or why they cannot all be kept. */
+function keptRedirectsError(head: UnsignedOperation): string | null {
+  const seen = new Set<string>();
+  for (const [id, s] of Object.entries(head.services)) {
+    if (!isRedirectServiceId(id)) continue;
+    const fix = "; pass redirectUris, or [] to clear them";
+    if (s.type !== REDIRECT_SERVICE_TYPE) return `the app's ${id} service has the wrong type${fix}`;
+    const why = validateRedirectUri(s.endpoint);
+    if (why !== null) return `the app's current ${id} is invalid (${why})${fix}`;
+    if (seen.has(s.endpoint)) return `the app's current redirect URIs repeat ${s.endpoint}${fix}`;
+    seen.add(s.endpoint);
+  }
+  return null;
+}
+
 /**
  * Update an app's profile, or give a plain DID its first one. `currentState` is the DID's head
- * ({ cid, op }, as DirectoryClient.head returns it). It must be an app already (it satisfies
- * the app-DID policy), or a plain DID: no control commitment, no services, and no `#wallet`
- * or `#dimo_org` key, so never a car, a person or an org. `name` replaces the name (a first
- * profile needs one); `redirectUris` replaces every redirect URI (renumbered from
- * dimo_redirect_1; [] removes them all). What is left out stays as it is, and so does every
- * other key, alias and service. `prev` is the head's cid. Throws PolicyError when the head
- * cannot take a profile or the result breaks the policy (assertAppDid).
+ * ({ cid, op }, as DirectoryClient.head returns it). It must be an app (uncontrolled, at
+ * least one app service) or a plain DID (uncontrolled, no services, no `#wallet` or
+ * `#dimo_org` key), so never a car, a person or an org. The head's current profile is not
+ * validated, so a head whose profile breaks the rules can be repaired. `name` replaces the
+ * name (a first profile needs one); `redirectUris` replaces every redirect URI (renumbered
+ * from dimo_redirect_1; [] removes them all). What is left out stays as it is, and so does
+ * every other key, alias and service, but only a valid name or valid redirects can stay: an
+ * omitted name that is missing or invalid, or an omitted redirect set with an invalid or
+ * repeated URI, is PolicyError `app_profile_invalid` asking for it. Only the new profile is
+ * validated (assertAppDid). `prev` is the head's cid.
  */
 export function buildAppUpdate(
   currentState: { cid: string; op: UnsignedOperation },
@@ -99,6 +132,14 @@ export function buildAppUpdate(
 ): UnsignedOperation {
   const head = currentState.op;
   assertAppHead(head);
+  if (changes.name === undefined) {
+    const why = keptNameError(head);
+    if (why !== null) throw new PolicyError("app_profile_invalid", why);
+  }
+  if (changes.redirectUris === undefined) {
+    const why = keptRedirectsError(head);
+    if (why !== null) throw new PolicyError("app_profile_invalid", why);
+  }
   let services: Services = structuredClone(head.services);
   if (changes.name !== undefined) {
     services[APP_SERVICE_ID] = { type: APP_SERVICE_TYPE, endpoint: changes.name };
