@@ -65,13 +65,14 @@ const isAppish = (id: string, s: { type: string }): boolean =>
   s.type === APP_SERVICE_TYPE ||
   s.type === REDIRECT_SERVICE_TYPE;
 
+/** Classification counts only `dimo_app` and `dimo_redirect_1` to `_10` (as did-directory does), not the wider isAppish set. */
 const hasAppService = (head: UnsignedOperation): boolean =>
-  Object.entries(head.services).some(([id, s]) => isAppish(id, s));
+  Object.keys(head.services).some((id) => id === APP_SERVICE_ID || isRedirectServiceId(id));
 
 /**
  * Classifies a head without validating its current profile, so a profile that breaks the rules
  * can be repaired. An app: a plc_operation with no control commitment and at least one app
- * app-ish service (see isAppish) of any validity; other keys and services may sit
+ * service `dimo_app` or `dimo_redirect_1` to `_10` of any validity; other keys and services may sit
  * beside it. A plain DID: a plc_operation with no control commitment, no services at all and
  * no `#wallet` or `#dimo_org` key. Anything else is PolicyError:
  * `services_not_allowed` for a car, `app_profile_invalid` otherwise.
@@ -144,9 +145,11 @@ function keptRedirects(head: UnsignedOperation): { uris: string[] } | { error: s
  * name (a first profile needs one); `redirectUris` replaces every redirect URI (renumbered
  * from dimo_redirect_1; [] removes them all). What is left out stays as it is, and so does
  * every other key, alias and service (every app-ish service is replaced by the new profile, a
- * kept redirect set renumbered from dimo_redirect_1 in its current numeric order), but only a valid name or valid redirects can stay: an
- * omitted name that is missing or invalid, or an omitted redirect set with an invalid or
- * repeated URI, is PolicyError `app_profile_invalid` asking for it. Only the new profile is
+ * kept redirect set renumbered from dimo_redirect_1 in its current numeric order), but only a
+ * valid name or valid redirects can stay: an omitted name that is missing, invalid or of the
+ * wrong type, or an omitted redirect set with an invalid, repeated, wrong-typed or out-of-range
+ * redirect URI (or a DimoRedirectUri-typed service under another id), is PolicyError
+ * `app_profile_invalid` asking for it. Only the new profile is
  * validated (assertAppDid). `prev` is the head's cid.
  */
 export function buildAppUpdate(

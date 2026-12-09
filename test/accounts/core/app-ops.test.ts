@@ -438,8 +438,25 @@ describe("buildAppUpdate repairs a profile that breaks the rules", () => {
       dimo_redirect_1: uri("https://a.example/"),
       other: { type: "X", endpoint: "y" },
     });
+    // Replacing removes the wider set, but a head is classified as an app only by dimo_app or
+    // dimo_redirect_1..10, so a head whose only app-like service is another one is refused.
     const typed = app({ typed: { type: "DimoApp", endpoint: "x" } });
-    expect(Object.keys(update(typed, { name: "Fleet" }).services).sort()).toEqual(["dimo_app"]);
+    expect(policyCode(() => update(typed, { name: "Fleet" }))).toBe("app_profile_invalid");
+    const eleven = app({ dimo_redirect_11: uri("https://a.example/") });
+    expect(policyCode(() => update(eleven, { name: "Fleet" }))).toBe("app_profile_invalid");
+  });
+
+  it("refuses a #wallet DID whose only app-like service is out of range or under another id", () => {
+    const verificationMethods = { signing: K1, wallet: WALLET };
+    const cases: UnsignedOperation["services"][] = [
+      { dimo_redirect_11: uri("https://a.example/") },
+      { typed: { type: "DimoApp", endpoint: "x" } },
+    ];
+    for (const services of cases) {
+      expect(policyCode(() => update(app(services, { verificationMethods }), { name: "Fleet" }))).toBe(
+        "app_profile_invalid"
+      );
+    }
   });
 
   it("says what to pass when kept redirects repeat", () => {
