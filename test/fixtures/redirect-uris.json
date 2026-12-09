@@ -1,5 +1,5 @@
 {
-  "comment": "App redirect URI rule, shared by did-directory (pkg/app.ValidateRedirectURI) and the accounts SDK (validateRedirectUri). Every case must give the same accept/refuse answer in both. The rule: <scheme>://<host>[:<port>][<path>][?<query>], 1 to 512 bytes, no fragment, no userinfo. scheme is https, or http only when host is localhost, 127.0.0.1 or [::1]; lower case. host is a lower-case DNS name (labels of [a-z0-9-], 1 to 63 chars, not starting or ending with '-', 1 to 253 chars in all, no empty label, no trailing dot, last label not all digits), or an IPv4 address (four decimal octets 0 to 255, no leading zeros), or exactly [::1]. port is 1 to 5 digits, no leading zero, 1 to 65535. path is empty or '/' then characters from A-Z a-z 0-9 - . _ ~ ! $ & ' ( ) * + , ; = : @ / or %HH. query is '?' then the path characters plus '?', or %HH.",
+  "comment": "App redirect URI rule, shared by did-directory (pkg/app.ValidateRedirectURI) and the accounts SDK (validateRedirectUri). Every case must give the same accept/refuse answer in both. The rule: <scheme>://<host>[:<port>][<path>][?<query>], 1 to 512 bytes, no fragment, no userinfo. scheme is https, or http only when host is localhost, 127.0.0.1 or [::1]; lower case. host is a lower-case DNS name (labels of [a-z0-9-], 1 to 63 chars, not starting or ending with '-', 1 to 253 chars in all, no empty label, no trailing dot, last label neither all digits nor 0x followed by zero or more hex digits, since a browser reads such a host as IPv4; an xn-- label is not checked for valid Punycode: a browser refuses an invalid one, so it can be registered but never used), or an IPv4 address (four decimal octets 0 to 255, no leading zeros), or exactly [::1]. port is 1 to 5 digits, no leading zero, 1 to 65535. path is empty or '/' then characters from A-Z a-z 0-9 - . _ ~ ! $ & ' ( ) * + , ; = : @ / or %HH. query is '?' then the path characters plus '?', or %HH.",
   "accept": [
     "https://fleet.example/cb",
     "https://fleet.example",
@@ -27,7 +27,10 @@
     "https://10.0.0.1:8443/cb",
     "https://0.0.0.0/cb",
     "https://255.255.255.255/cb",
-    "https://[::1]/cb"
+    "https://[::1]/cb",
+    "https://0xfleet.example/cb",
+    "https://fleet.0xg/cb",
+    "https://0x7f000001.example/cb"
   ],
   "refuse": [
     "",
@@ -90,16 +93,39 @@
     "https://[::1/cb",
     "https://::1/cb",
     "https://[0:0:0:0:0:0:0:1]/cb",
-    "https://bücher.example/",
-    "https://fleet.example/café",
+    "https://b\u00fccher.example/",
+    "https://fleet.example/caf\u00e9",
     "https://fleet.example/\u0000",
     "https://fleet.example/\t",
-    "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example/"
+    "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example/",
+    "https://0x7f000001/cb",
+    "https://0xa9fea9fe/latest",
+    "https://127.0.0x1/",
+    "https://fleet.0x/",
+    "https://fleet.0xff/",
+    "https://0x/cb",
+    "https://fleet.example.0x7f/cb"
   ],
   "generated": [
-    {"name": "513 bytes", "build": "\"https://fleet.example/\" + \"a\" * 491", "expect": "refuse"},
-    {"name": "512 bytes", "build": "\"https://fleet.example/\" + \"a\" * 490", "expect": "accept"},
-    {"name": "host of 254 chars", "build": "\"https://\" + (\"a\" * 63 + \".\") * 3 + \"a\" * 62 + \"/\"", "expect": "refuse"},
-    {"name": "host of 253 chars", "build": "\"https://\" + (\"a\" * 63 + \".\") * 3 + \"a\" * 61 + \"/\"", "expect": "accept"}
+    {
+      "name": "513 bytes",
+      "build": "\"https://fleet.example/\" + \"a\" * 491",
+      "expect": "refuse"
+    },
+    {
+      "name": "512 bytes",
+      "build": "\"https://fleet.example/\" + \"a\" * 490",
+      "expect": "accept"
+    },
+    {
+      "name": "host of 254 chars",
+      "build": "\"https://\" + (\"a\" * 63 + \".\") * 3 + \"a\" * 62 + \"/\"",
+      "expect": "refuse"
+    },
+    {
+      "name": "host of 253 chars",
+      "build": "\"https://\" + (\"a\" * 63 + \".\") * 3 + \"a\" * 61 + \"/\"",
+      "expect": "accept"
+    }
   ]
 }

@@ -396,4 +396,84 @@ describe("buildAppUpdate repairs a profile that breaks the rules", () => {
       "app_profile_invalid"
     );
   });
+
+  it("refuses a kept name or kept redirects of the wrong type, asking for an explicit value", () => {
+    const wrongName = app({ dimo_app: { type: "Wrong", endpoint: "Fleet" } });
+    expect(message(() => update(wrongName, {}))).toMatch(/pass a name/);
+    expect(appProfile(update(wrongName, { name: "Fleet" }))!.name).toBe("Fleet");
+    const wrongRedirect = app({ dimo_app: NAME, dimo_redirect_1: { type: "Wrong", endpoint: "https://a.example/" } });
+    expect(message(() => update(wrongRedirect, {}))).toMatch(/pass redirectUris/);
+    expect(appProfile(update(wrongRedirect, { redirectUris: [] }))!.redirectUris).toEqual([]);
+  });
+
+  it("renumbers kept redirects dimo_redirect_1..n in their current numeric order", () => {
+    const head = app({
+      dimo_app: NAME,
+      dimo_redirect_3: uri("https://c.example/"),
+      dimo_redirect_1: uri("https://a.example/"),
+      dimo_redirect_10: uri("https://d.example/"),
+    });
+    const op = update(head, { name: "Renamed" });
+    expect(op.services).toEqual({
+      dimo_app: { type: "DimoApp", endpoint: "Renamed" },
+      dimo_redirect_1: uri("https://a.example/"),
+      dimo_redirect_2: uri("https://c.example/"),
+      dimo_redirect_3: uri("https://d.example/"),
+    });
+  });
+
+  it("replaces every app-ish service, out of range or mis-typed, and keeps the others", () => {
+    const head = app({
+      dimo_app: NAME,
+      dimo_redirect_0: uri("https://zero.example/"),
+      dimo_redirect_11: uri("https://eleven.example/"),
+      dimo_redirect_01: uri("https://lead.example/"),
+      stray: { type: "DimoRedirectUri", endpoint: "https://stray.example/" },
+      other: { type: "X", endpoint: "y" },
+    });
+    expect(message(() => update(head, {}))).toMatch(/pass redirectUris/);
+    const op = update(head, { redirectUris: ["https://a.example/"] });
+    expect(op.services).toEqual({
+      dimo_app: NAME,
+      dimo_redirect_1: uri("https://a.example/"),
+      other: { type: "X", endpoint: "y" },
+    });
+    const typed = app({ typed: { type: "DimoApp", endpoint: "x" } });
+    expect(Object.keys(update(typed, { name: "Fleet" }).services).sort()).toEqual(["dimo_app"]);
+  });
+
+  it("says what to pass when kept redirects repeat", () => {
+    const head = app({
+      dimo_app: NAME,
+      dimo_redirect_1: uri("https://a.example/"),
+      dimo_redirect_2: uri("https://a.example/"),
+    });
+    expect(message(() => update(head, {}))).toMatch(/repeat.*pass redirectUris, or \[\] to clear/);
+  });
+
+  it("refuses kept redirects when any redirect-like service is out of range, mis-typed or under another id", () => {
+    const extras: UnsignedOperation["services"][] = [
+      { dimo_redirect_11: uri("https://a.example/") },
+      { dimo_redirect_0: uri("https://a.example/") },
+      { dimo_redirect_2: { type: "Wrong", endpoint: "https://a.example/" } },
+      { stray: uri("https://a.example/") },
+    ];
+    for (const extra of extras) {
+      const head = app({ dimo_app: NAME, dimo_redirect_1: uri("https://ok.example/"), ...extra });
+      expect(
+        message(() => update(head, {})),
+        JSON.stringify(extra)
+      ).toMatch(/pass redirectUris, or \[\] to clear/);
+      expect(update(head, { redirectUris: [] }).services).toEqual({ dimo_app: NAME });
+    }
+  });
+
+  it("removes a DimoApp-typed service under another id without refusing the kept name", () => {
+    const head = app({
+      dimo_app: NAME,
+      typed: { type: "DimoApp", endpoint: "Other" },
+      keep: { type: "X", endpoint: "y" },
+    });
+    expect(update(head, {}).services).toEqual({ dimo_app: NAME, keep: { type: "X", endpoint: "y" } });
+  });
 });

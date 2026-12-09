@@ -76,7 +76,8 @@ export function validateAppName(name: string): string | null {
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const OCTET = /^(?:0|[1-9][0-9]{0,2})$/;
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-const ALL_DIGITS = /^[0-9]+$/;
+/** A last label a browser reads as a number (WHATWG "ends in a number"): all digits, or 0x and hex digits. */
+const NUMERIC_LABEL = /^(?:[0-9]+|0x[0-9a-f]*)$/;
 const PORT = /^[1-9][0-9]{0,4}$/;
 /** A path or query character: the RFC 3986 pchar set, or a %HH escape. */
 const PATH = /^(?:[A-Za-z0-9\-._~!$&'()*+,;=:@/]|%[0-9A-Fa-f]{2})*$/;
@@ -87,11 +88,11 @@ const isIpv4 = (host: string): boolean => {
   return octets.length === 4 && octets.every((o) => OCTET.test(o) && Number(o) <= 255);
 };
 
-/** A lower-case DNS name: 1 to 253 chars, labels of 1 to 63 [a-z0-9-] not starting or ending with '-', last label not all digits. */
+/** A lower-case DNS name: 1 to 253 chars, labels of 1 to 63 [a-z0-9-] not starting or ending with '-', last label neither all digits nor 0x and hex digits. */
 const isDnsName = (host: string): boolean => {
   if (host.length < 1 || host.length > 253) return false;
   const labels = host.split(".");
-  return labels.every((l) => DNS_LABEL.test(l)) && !ALL_DIGITS.test(labels[labels.length - 1]!);
+  return labels.every((l) => DNS_LABEL.test(l)) && !NUMERIC_LABEL.test(labels[labels.length - 1]!);
 };
 
 /**
@@ -102,11 +103,16 @@ const isDnsName = (host: string): boolean => {
  * userinfo. The scheme is lower-case `https`, or `http` only when the host is `localhost`,
  * `127.0.0.1` or `[::1]`. The host is a lower-case DNS name (labels of [a-z0-9-], 1 to 63
  * chars, not starting or ending with '-', 1 to 253 chars in all, no empty label, no trailing
- * dot, last label not all digits), an IPv4 address (four decimal octets 0 to 255, no leading
+ * dot, last label neither all digits nor `0x` followed by zero or more hex digits, which a
+ * browser reads as an IPv4 number), an IPv4 address (four decimal octets 0 to 255, no leading
  * zeros), or exactly `[::1]`. The port is 1 to 5 digits, no leading zero, 1 to 65535. The path
  * is empty or '/' then A-Z a-z 0-9 - . _ ~ ! $ & ' ( ) * + , ; = : @ / or %HH; the query is
- * '?' then those characters plus '?'. Nothing is normalized: the login compares the string
- * exactly, and a browser neither refuses nor rewrites anything this accepts.
+ * '?' then those characters plus '?'. An `xn--` label is not checked for valid Punycode: a
+ * browser refuses an invalid one, so such a URI can be registered but never used (it fails
+ * closed). A browser never rewrites the scheme or the host of an accepted URI; it may drop a
+ * default port, resolve dot segments, add '/' to an empty path and percent-encode `'` in the
+ * query. None of that matters: the login compares the raw string the app sends with the
+ * published one, and nothing is normalized here.
  */
 export function validateRedirectUri(uri: string): string | null {
   if (typeof uri !== "string") return "redirect URI must be a string";
