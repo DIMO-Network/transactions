@@ -73,92 +73,40 @@ export function validateAppName(name: string): string | null {
   return null;
 }
 
-/** Printable ASCII (0x21-0x7E) less the backslash. */
-const PRINTABLE = /^[\x21-\x5b\x5d-\x7e]+$/;
-const HEX = /^[0-9A-Fa-f]$/;
-/** ASCII that Go's net/url allows unescaped in a host (and in an IPv6 zone). */
-const HOST_CHAR = /^[A-Za-z0-9\-._~!$&'()*+,;=:[\]<>"]$/;
-const LOOPBACK = new Set(["localhost", "127.0.0.1", "::1"]);
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const OCTET = /^(?:0|[1-9][0-9]{0,2})$/;
+const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const ALL_DIGITS = /^[0-9]+$/;
+const PORT = /^[1-9][0-9]{0,4}$/;
+/** A path or query character: the RFC 3986 pchar set, or a %HH escape. */
+const PATH = /^(?:[A-Za-z0-9\-._~!$&'()*+,;=:@/]|%[0-9A-Fa-f]{2})*$/;
+const QUERY = /^(?:[A-Za-z0-9\-._~!$&'()*+,;=:@/?]|%[0-9A-Fa-f]{2})*$/;
 
-/** Go's validOptionalPort: empty, or ':' and only digits (any number, any value). */
-const validOptionalPort = (port: string): boolean => port === "" || /^:[0-9]*$/.test(port);
+const isIpv4 = (host: string): boolean => {
+  const octets = host.split(".");
+  return octets.length === 4 && octets.every((o) => OCTET.test(o) && Number(o) <= 255);
+};
 
-/**
- * Go's unescape check for a host ("host") or an IPv6 zone ("zone"): every '%' starts two hex
- * digits; in a host an escape is only for a non-ASCII byte or "%25"; in a zone an escaped byte
- * is a space, '%' or a byte allowed unescaped; and every other byte is allowed unescaped.
- */
-function escapesOk(s: string, mode: "host" | "zone"): boolean {
-  for (let i = 0; i < s.length; ) {
-    if (s[i] === "%") {
-      if (i + 2 >= s.length || !HEX.test(s[i + 1]!) || !HEX.test(s[i + 2]!)) return false;
-      const escape = s.slice(i, i + 3);
-      const v = parseInt(escape.slice(1), 16);
-      if (mode === "host" && v < 0x80 && escape !== "%25") return false;
-      if (mode === "zone" && escape !== "%25" && v !== 0x20 && !(v < 0x80 && HOST_CHAR.test(String.fromCharCode(v)))) {
-        return false;
-      }
-      i += 3;
-    } else {
-      if (!HOST_CHAR.test(s[i]!)) return false;
-      i++;
-    }
-  }
-  return true;
-}
-
-/** An IPv6 address, as netip.ParseAddr reads one (the WHATWG URL parser's IPv6 grammar). */
-function isIpv6(address: string): boolean {
-  if (address === "" || !/^[0-9A-Fa-f:.]+$/.test(address)) return false;
-  try {
-    new URL(`http://[${address}]/`);
-    return true;
-  } catch {
-    return false;
-  }
-}
+/** A lower-case DNS name: 1 to 253 chars, labels of 1 to 63 [a-z0-9-] not starting or ending with '-', last label not all digits. */
+const isDnsName = (host: string): boolean => {
+  if (host.length < 1 || host.length > 253) return false;
+  const labels = host.split(".");
+  return labels.every((l) => DNS_LABEL.test(l)) && !ALL_DIGITS.test(labels[labels.length - 1]!);
+};
 
 /**
- * The hostname Go's url.Parse gives the authority's host[:port] (URL.Hostname: no port, no
- * brackets, unescaped), or null where url.Parse fails. Go 1.27, http and https.
- */
-function goHostname(hostPort: string): string | null {
-  const open = hostPort.lastIndexOf("[");
-  if (open > 0) return null;
-  if (open === 0) {
-    const close = hostPort.lastIndexOf("]");
-    if (close < 0 || !validOptionalPort(hostPort.slice(close + 1))) return null;
-    const literal = hostPort.slice(1, close);
-    // RFC 6874: "%25" starts a zone. The address part takes no escapes (a non-ASCII byte
-    // would not parse as an address either), and only IPv6, not IPv4, may be in brackets.
-    const zoneAt = literal.indexOf("%25");
-    const address = zoneAt < 0 ? literal : literal.slice(0, zoneAt);
-    if (address.includes("%") || !isIpv6(address)) return null;
-    if (zoneAt < 0) return address;
-    const zone = literal.slice(zoneAt);
-    // netip.ParseAddr needs a non-empty zone after the '%' that "%25" decodes to. The
-    // hostname is only compared with the loopback names, which a zoned one never is, so
-    // the zone is left escaped.
-    if (!escapesOk(zone, "zone") || zone === "%25") return null;
-    return `${address}%${zone.slice(3)}`;
-  }
-  // http and https take one ':' in a host, before the port.
-  const colon = hostPort.indexOf(":");
-  if (colon >= 0 && !validOptionalPort(hostPort.slice(colon))) return null;
-  if (!escapesOk(hostPort, "host")) return null;
-  const host = colon >= 0 ? hostPort.slice(0, colon) : hostPort;
-  // Only non-ASCII bytes and "%25" are escaped, so the escaped form is a loopback name
-  // exactly when the unescaped one is, and is empty exactly when it is.
-  return host;
-}
-
-/**
- * The redirect URI rule. Returns null for a valid URI, else why it is not: 1 to 512 bytes of
- * printable ASCII (0x21-0x7E, no backslash; write a non-ASCII host or path escaped), no '#',
- * starting with the lower-case `https://` or `http://`, parsing as Go's url.Parse parses it,
- * with no userinfo and a non-empty host, and http only when the hostname is exactly
- * `localhost`, `127.0.0.1` or `::1` (written `[::1]`). Nothing is normalized: the login
- * compares the string exactly. Matches did-directory's pkg/app ValidateRedirectURI.
+ * The redirect URI rule, shared with did-directory (pkg/app ValidateRedirectURI) through
+ * test/fixtures/redirect-uris.json. Returns null for a valid URI, else why it is not.
+ *
+ * `<scheme>://<host>[:<port>][<path>][?<query>]`, 1 to 512 UTF-8 bytes, no fragment, no
+ * userinfo. The scheme is lower-case `https`, or `http` only when the host is `localhost`,
+ * `127.0.0.1` or `[::1]`. The host is a lower-case DNS name (labels of [a-z0-9-], 1 to 63
+ * chars, not starting or ending with '-', 1 to 253 chars in all, no empty label, no trailing
+ * dot, last label not all digits), an IPv4 address (four decimal octets 0 to 255, no leading
+ * zeros), or exactly `[::1]`. The port is 1 to 5 digits, no leading zero, 1 to 65535. The path
+ * is empty or '/' then A-Z a-z 0-9 - . _ ~ ! $ & ' ( ) * + , ; = : @ / or %HH; the query is
+ * '?' then those characters plus '?'. Nothing is normalized: the login compares the string
+ * exactly, and a browser neither refuses nor rewrites anything this accepts.
  */
 export function validateRedirectUri(uri: string): string | null {
   if (typeof uri !== "string") return "redirect URI must be a string";
@@ -166,23 +114,49 @@ export function validateRedirectUri(uri: string): string | null {
   if (bytes < 1 || bytes > MAX_REDIRECT_URI_BYTES) {
     return `redirect URI must be 1 to ${MAX_REDIRECT_URI_BYTES} bytes, got ${bytes}`;
   }
-  if (!PRINTABLE.test(uri)) return "redirect URI must be printable ASCII with no space or backslash";
   if (uri.includes("#")) return "redirect URI must not contain a fragment";
   let plain: boolean;
   if (uri.startsWith("https://")) plain = false;
   else if (uri.startsWith("http://")) plain = true;
-  else return "redirect URI must be an absolute https URL (or http on localhost, 127.0.0.1 or [::1])";
-  // As url.Parse: the query goes first, then the authority runs to the first '/'.
-  const hierarchical = uri.slice(uri.indexOf("//") + 2).split("?")[0]!;
-  const slash = hierarchical.indexOf("/");
-  const authority = slash < 0 ? hierarchical : hierarchical.slice(0, slash);
-  const path = slash < 0 ? "" : hierarchical.slice(slash);
-  if (/%(?![0-9A-Fa-f]{2})/.test(path)) return "redirect URI does not parse: invalid escape in the path";
+  else return "redirect URI must start with the lower-case https:// (or http:// on localhost, 127.0.0.1 or [::1])";
+  const rest = uri.slice(plain ? 7 : 8);
+  const queryAt = rest.indexOf("?");
+  const beforeQuery = queryAt < 0 ? rest : rest.slice(0, queryAt);
+  const query = queryAt < 0 ? null : rest.slice(queryAt + 1);
+  const slash = beforeQuery.indexOf("/");
+  const authority = slash < 0 ? beforeQuery : beforeQuery.slice(0, slash);
+  const path = slash < 0 ? "" : beforeQuery.slice(slash);
   if (authority.includes("@")) return "redirect URI must not have userinfo";
-  const host = goHostname(authority);
-  if (host === null) return "redirect URI does not parse: invalid host or port";
+  let host = authority;
+  let port: string | null = null;
+  if (authority.startsWith("[")) {
+    const close = authority.indexOf("]");
+    host = close < 0 ? authority : authority.slice(0, close + 1);
+    if (close >= 0 && close + 1 < authority.length) {
+      if (authority[close + 1] !== ":") return "redirect URI has an invalid host";
+      port = authority.slice(close + 2);
+    }
+  } else {
+    const colon = authority.indexOf(":");
+    if (colon >= 0) {
+      host = authority.slice(0, colon);
+      port = authority.slice(colon + 1);
+    }
+  }
   if (host === "") return "redirect URI must have a host";
+  if (host.startsWith("[")) {
+    if (host !== "[::1]") return "redirect URI may use an IPv6 literal only as [::1]";
+  } else if (!isIpv4(host) && !isDnsName(host)) {
+    return "redirect URI host must be a lower-case DNS name or an IPv4 address";
+  }
+  if (port !== null && (!PORT.test(port) || Number(port) > 65535)) {
+    return "redirect URI port must be 1 to 65535, with no leading zero";
+  }
   if (plain && !LOOPBACK.has(host)) return "redirect URI may use http only on localhost, 127.0.0.1 or [::1]";
+  if (!PATH.test(path))
+    return "redirect URI path may only have A-Z a-z 0-9 - . _ ~ ! $ & ' ( ) * + , ; = : @ / and %HH escapes";
+  if (query !== null && !QUERY.test(query))
+    return "redirect URI query may only have the path characters, '?' and %HH escapes";
   return null;
 }
 

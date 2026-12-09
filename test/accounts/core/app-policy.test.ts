@@ -168,24 +168,32 @@ describe("validateRedirectUri", () => {
     "http://[::1]:3000/cb",
     "http://[::1]/cb",
     "https://localhost/cb",
-    "https://" + "a".repeat(512 - "https://".length),
-    // As Go's url.Parse: the port is digits of any value, possibly none.
-    "https://fleet.example:99999/cb",
-    "https://fleet.example:/cb",
+    "https://fleet.example/" + "a".repeat(512 - "https://fleet.example/".length),
     // '@' outside the authority is not userinfo.
     "https://fleet.example/a@b",
     "https://fleet.example/cb?u=a@b",
-    // Go checks the path's escapes, not the query's.
-    "https://fleet.example/cb?x=%zz",
-    // A host may escape non-ASCII bytes, and https may use any IPv6 literal.
-    "https://caf%C3%A9.example/cb",
-    "https://[2001:db8::1]:8443/cb",
-    "https://[0:0:0:0:0:0:0:1]/cb",
-    "https://[::ffff:127.0.0.1]/cb",
   ];
   for (const v of ok) it(`accepts ${v}`, () => expect(validateRedirectUri(v)).toBeNull());
 
   const bad: Record<string, string> = {
+    // The strict grammar (test/fixtures/redirect-uris.json) refuses what Go's url.Parse took.
+    "port above 65535": "https://fleet.example:99999/cb",
+    "empty port": "https://fleet.example:/cb",
+    "bad escape in the query": "https://fleet.example/cb?x=%zz",
+    "escaped host": "https://caf%C3%A9.example/cb",
+    "IPv6 other than [::1]": "https://[2001:db8::1]:8443/cb",
+    "long-form [::1] on https": "https://[0:0:0:0:0:0:0:1]/cb",
+    "IPv4-mapped IPv6": "https://[::ffff:127.0.0.1]/cb",
+    "single-label host of 504 chars": "https://" + "a".repeat(504),
+    // The strict grammar (test/fixtures/redirect-uris.json) refuses what Go's url.Parse took.
+    "port above 65535": "https://fleet.example:99999/cb",
+    "empty port": "https://fleet.example:/cb",
+    "bad escape in the query": "https://fleet.example/cb?x=%zz",
+    "escaped host": "https://caf%C3%A9.example/cb",
+    "IPv6 other than [::1]": "https://[2001:db8::1]:8443/cb",
+    "long-form [::1] on https": "https://[0:0:0:0:0:0:0:1]/cb",
+    "IPv4-mapped IPv6": "https://[::ffff:127.0.0.1]/cb",
+    "single-label host of 504 chars": "https://" + "a".repeat(504),
     empty: "",
     "http on a public host": "http://example.com/cb",
     "http on a lookalike": "http://localhost.example.com/cb",
