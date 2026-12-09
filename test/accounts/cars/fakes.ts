@@ -216,13 +216,15 @@ export function vectorCustody(...bytes: string[]) {
  */
 export async function vectorCarCtx(opts: {
   ops: string[];
+  /** Operations appended after `ops` (already signed). */
+  extra?: Operation[];
   person?: string;
   openings?: { controller: string; era: number; salt: string }[];
   custody?: string[];
   now?: Date;
 }) {
   const events: Events = [];
-  const directory = fakeDirectory(events, { [VECTOR_CAR]: opts.ops.map(signedVector) });
+  const directory = fakeDirectory(events, { [VECTOR_CAR]: [...opts.ops.map(signedVector), ...(opts.extra ?? [])] });
   const orgHost = fakeOrgHost(events, { registered: true });
   const person = opts.person ?? PERSON;
   for (const o of opts.openings ?? [])

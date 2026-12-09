@@ -14,12 +14,14 @@ import type { AuditEntry, DirectoryClient } from "../directory/client.js";
 import {
   AccountSdkError,
   DeactivatedError,
+  DidNotFoundError,
   DirectoryRejectedError,
   HeadMovedError,
   InvalidDidError,
   UsageError,
 } from "../errors.js";
-import { openingOf, readOpening, VEHICLE_CONTROL } from "./cars.js";
+import { ceilSecond, erasOf, type LogEra, logState, tombstoneMode } from "./car-log.js";
+import { type CarState, openingOf, readOpening, VEHICLE_CONTROL } from "./cars.js";
 import type { CarsContext } from "./index.js";
 
 export interface DeleteCarArgs {
@@ -46,7 +48,7 @@ export interface PendingCarDeletion {
   prevCid: string;
   signedTombstone: Operation;
   /** As CarDeletion.priorErasRetained. */
-  priorErasRetained: number[];
+  priorErasRetained: number[] | null;
 }
 
 /** A car deletion the directory applied. */
@@ -62,73 +64,87 @@ export interface CarDeletion {
    * number, found by their own openings in the versions of their `vehicleControl` record (before
    * a revoke_since, or before they sold the car and bought it back). A hard delete covers only
    * the final era, so these eras keep their history, as after a sale, for the grants that keep
-   * history. Tell the person.
+   * history. Tell the person. null when it is unknown: the org host would not serve the commit
+   * log (a hard delete goes ahead regardless).
    */
-  priorErasRetained: number[];
+  priorErasRetained: number[] | null;
 }
 
-export type CarDeleteIncompleteCode = "car_delete_incomplete" | "car_delete_stale";
+/** What deleteCar would do, from previewCarDelete. */
+export interface CarDeletePreview {
+  /**
+   * The car's state for the person, from its verified log and their opening. Only `active` can
+   * be deleted; `unfinished` means the directory does not know the DID.
+   */
+  state: CarState;
+  /** As CarDeletion.priorErasRetained, for an `active` car; empty otherwise. */
+  priorErasRetained: number[] | null;
+}
+
+export type CarDeleteIncompleteCode = "car_delete_incomplete" | "car_delete_stale" | "car_delete_clock_skew";
+
+/** The directory's refusal of an effectiveAt outside its window (did-directory's withinSkew). */
+const OUT_OF_WINDOW = /effectiveAt must be within \S+ of the directory clock/;
+
+const messages: Record<CarDeleteIncompleteCode, string> = {
+  car_delete_incomplete: "incomplete (resumeCarDelete finishes it)",
+  car_delete_stale: "cannot apply (call deleteCar again)",
+  car_delete_clock_skew:
+    "refused: its effectiveAt is more than 5 minutes from the directory's clock (a device clock that is off: pass the session's clockOffsetMs or fix the clock; or a resume more than 5 minutes late); call deleteCar again",
+};
 
 /**
  * deleteCar (or resumeCarDelete) signed the tombstone but did not see it applied. `pending` is
  * non-enumerable, so error reporters and JSON.stringify leave the signed tombstone out.
  * - `car_delete_incomplete`: the outcome is unknown or the directory was unavailable (a network
  *   error, a 5xx, a 429): call resumeCarDelete(pending), which never signs again.
- * - `car_delete_stale`: the directory refused this tombstone (the head moved, or a 400 such as
- *   an effectiveAt more than 5 minutes from its clock after a late resume): it can never apply.
- *   Call deleteCar again, which signs a fresh one.
+ * - `car_delete_stale`: the directory refused this tombstone (the head moved, or another 400): it
+ *   can never apply. When another tombstone deleted the car first, `appliedMode` is the mode it
+ *   applied with (a person who asked for hard learns the car went soft). Otherwise call
+ *   deleteCar again, which signs a fresh one.
+ * - `car_delete_clock_skew`: the directory refused the tombstone's effectiveAt as more than 5
+ *   minutes from its clock: pass the session's clockOffsetMs (or fix the device clock), and call
+ *   deleteCar again.
  */
 export class CarDeleteIncompleteError extends AccountSdkError {
   declare readonly code: CarDeleteIncompleteCode;
   declare readonly pending: PendingCarDeletion;
-  constructor(pending: PendingCarDeletion, cause: unknown, code: CarDeleteIncompleteCode = "car_delete_incomplete") {
+  readonly appliedMode?: CarDeleteMode;
+  constructor(
+    pending: PendingCarDeletion,
+    cause: unknown,
+    code: CarDeleteIncompleteCode = "car_delete_incomplete",
+    appliedMode?: CarDeleteMode
+  ) {
     const why = cause instanceof Error ? cause.message : String(cause);
-    super(code, `car ${pending.car} deletion ${code === "car_delete_stale" ? "cannot apply" : "incomplete"}: ${why}`, {
-      cause,
-    });
+    const applied = appliedMode === undefined ? "" : ` (another tombstone already deleted it: ${appliedMode})`;
+    super(code, `car ${pending.car} deletion ${messages[code]}${applied}: ${why}`, { cause });
     this.name = "CarDeleteIncompleteError";
+    if (appliedMode !== undefined) this.appliedMode = appliedMode;
     Object.defineProperty(this, "pending", { value: pending, enumerable: false, writable: false, configurable: false });
   }
-}
-
-/** One control era as the verified log makes it (did-directory's ResolveControlState). */
-type LogEra = { number: number; commitment: string; start: string | null };
-
-/**
- * The eras of a verified car log: the genesis commitment opens era 0, and each dimo_transfer or
- * dimo_revoke_since starts the next at its effectiveAt with its own commitment. A plc_operation
- * on a car keeps the commitment (the directory refuses any other).
- */
-function erasOf(log: AuditEntry[]): LogEra[] {
-  const eras: LogEra[] = [];
-  for (const { operation: op } of log) {
-    if (op.prev === null) {
-      if (op.type === "plc_operation" && op.controlCommitment !== undefined) {
-        eras.push({ number: 0, commitment: op.controlCommitment, start: null });
-      }
-    } else if (
-      (op.type === "dimo_transfer" || op.type === "dimo_revoke_since") &&
-      eras.length > 0 &&
-      op.controlCommitment !== undefined &&
-      op.effectiveAt !== undefined &&
-      Number.isFinite(Date.parse(op.effectiveAt))
-    ) {
-      eras.push({ number: eras.length, commitment: op.controlCommitment, start: op.effectiveAt });
-    }
-  }
-  return eras;
 }
 
 /**
  * The person's earlier eras of `car`: those before the final one that an opening of theirs, in
  * any version of their `vehicleControl` record, opens. Reads the repository's commit log only
- * when the car has earlier eras.
+ * when the car has earlier eras; null when the host will not serve it.
  */
-async function ownPriorEras(ctx: Pick<CarsContext, "person" | "orgHost">, car: string, eras: LogEra[]) {
+async function ownPriorEras(
+  ctx: Pick<CarsContext, "person" | "orgHost">,
+  car: string,
+  eras: LogEra[]
+): Promise<number[] | null> {
   const prior = eras.slice(0, -1);
   if (prior.length === 0) return [];
+  let commits;
+  try {
+    commits = await ctx.orgHost.listCommits(ctx.person);
+  } catch {
+    return null;
+  }
   const openings: ControlOpening[] = [];
-  for (const c of await ctx.orgHost.listCommits(ctx.person)) {
+  for (const c of commits) {
     if (c.collection !== VEHICLE_CONTROL || c.rkey !== car) continue;
     const o = openingOf(ctx.person, c.record);
     if (o) openings.push(o);
@@ -143,9 +159,8 @@ async function ownPriorEras(ctx: Pick<CarsContext, "person" | "orgHost">, car: s
  * current era's start (the directory refuses that; a sale may have started it a moment ahead).
  */
 function effectiveAt(now: Date, eraStart: string | null): Date {
-  let t = Math.floor(now.getTime() / 1000) * 1000;
-  if (eraStart !== null) t = Math.max(t, Math.ceil(Date.parse(eraStart) / 1000) * 1000);
-  return new Date(t);
+  const t = Math.floor(now.getTime() / 1000) * 1000;
+  return new Date(eraStart === null ? t : Math.max(t, ceilSecond(eraStart)));
 }
 
 function deleted(pending: PendingCarDeletion): CarDeletion {
@@ -154,30 +169,75 @@ function deleted(pending: PendingCarDeletion): CarDeletion {
     mode: pending.mode,
     cid: computeCid(pending.signedTombstone),
     deletedAt: new Date(pending.signedTombstone.effectiveAt!),
-    priorErasRetained: [...pending.priorErasRetained],
+    priorErasRetained: pending.priorErasRetained === null ? null : [...pending.priorErasRetained],
   };
 }
 
-/** True when the verified log already ends with this tombstone. */
-async function applied(directory: DirectoryClient, car: string, cid: string): Promise<boolean> {
+/** The verified head, or undefined when it cannot be read. */
+async function headOf(directory: DirectoryClient, car: string): Promise<AuditEntry | undefined> {
   try {
-    return (await directory.auditLog(car)).at(-1)!.cid === cid;
+    return (await directory.auditLog(car)).at(-1);
   } catch {
-    return false;
+    return undefined;
   }
 }
 
+/** The mode of a tombstone other than ours that the head shows applied. */
+const otherTombstone = (head: AuditEntry | undefined, ours: string): CarDeleteMode | undefined =>
+  head && head.cid !== ours && head.operation.type === "plc_tombstone" ? tombstoneMode(head.operation) : undefined;
+
 /** Submit the signed tombstone; a lost answer counts once the verified head is this tombstone. Never signs. */
 async function submit(directory: DirectoryClient, pending: PendingCarDeletion): Promise<CarDeletion> {
+  const ours = computeCid(pending.signedTombstone);
   try {
     await directory.submit(pending.car, pending.signedTombstone);
   } catch (err) {
-    if (!(await applied(directory, pending.car, computeCid(pending.signedTombstone)))) {
-      const stale = err instanceof HeadMovedError || err instanceof DirectoryRejectedError;
-      throw new CarDeleteIncompleteError(pending, err, stale ? "car_delete_stale" : "car_delete_incomplete");
+    const head = await headOf(directory, pending.car);
+    if (head?.cid === ours) return deleted(pending);
+    if (err instanceof DirectoryRejectedError && OUT_OF_WINDOW.test(err.message)) {
+      throw new CarDeleteIncompleteError(pending, err, "car_delete_clock_skew");
     }
+    const stale = err instanceof HeadMovedError || err instanceof DirectoryRejectedError;
+    throw new CarDeleteIncompleteError(
+      pending,
+      err,
+      stale ? "car_delete_stale" : "car_delete_incomplete",
+      otherTombstone(head, ours)
+    );
   }
   return deleted(pending);
+}
+
+/** What deleteCar reads before it signs: the opening, the verified log, its eras and the state. */
+async function inspect(ctx: Pick<CarsContext, "person" | "orgHost" | "directory">, car: string, mode: CarDeleteMode) {
+  if (!DID_RE.test(car)) throw new InvalidDidError(car);
+  assertCarDeleteMode(mode);
+  const opening = await readOpening(ctx, car);
+  const log = await ctx.directory.auditLog(car);
+  const eras = erasOf(log);
+  return { opening, log, eras, state: logState(log, opening) };
+}
+
+/**
+ * What deleteCar(ctx, { car, mode }) would do, read-only, so the person sees it before they
+ * confirm: the car's state (only `active` can be deleted) and, for hard, priorErasRetained (the
+ * person's own earlier eras that keep their history; null when unknown). Throws as deleteCar does
+ * for an invalid DID or mode and a car with no opening; a DID the directory does not know is
+ * `unfinished`.
+ */
+export async function previewCarDelete(
+  ctx: Pick<CarsContext, "person" | "orgHost" | "directory">,
+  args: Pick<DeleteCarArgs, "car" | "mode">
+): Promise<CarDeletePreview> {
+  let seen;
+  try {
+    seen = await inspect(ctx, args.car, args.mode);
+  } catch (err) {
+    if (err instanceof DidNotFoundError) return { state: "unfinished", priorErasRetained: [] };
+    throw err;
+  }
+  const retained = seen.state === "active" && args.mode === "hard" ? await ownPriorEras(ctx, args.car, seen.eras) : [];
+  return { state: seen.state, priorErasRetained: retained };
 }
 
 /**
@@ -188,9 +248,11 @@ async function submit(directory: DirectoryClient, pending: PendingCarDeletion): 
  * 3. confirms the opening opens the current era's commitment (UsageError `car_not_controlled`
  *    otherwise: the car was sold, or the opening is not its current one);
  * 4. picks the custody key that is the head's rotation key (PolicyError `custody_key_missing`);
- * 5. for hard, finds the person's own earlier eras (CarDeletion.priorErasRetained).
+ * 5. for hard, finds the person's own earlier eras (CarDeletion.priorErasRetained; null when the
+ *    org host will not serve its commit log, which does not stop the delete).
  * Then it signs the tombstone (buildCarTombstone: the marker with `mode`, and effectiveAt from
  * the device clock plus `clockOffsetMs`, never before the current era's start) and submits it.
+ * previewCarDelete reads the same, without signing, for the person to confirm.
  *
  * Nothing is revoked: the marker makes the org host refuse the car's final era (hard) or close
  * it (soft) for every grant at once. A failure after signing is CarDeleteIncompleteError with
@@ -201,13 +263,9 @@ async function submit(directory: DirectoryClient, pending: PendingCarDeletion): 
  */
 export async function deleteCar(ctx: CarsContext, args: DeleteCarArgs): Promise<CarDeletion> {
   const { car, mode } = args;
-  if (!DID_RE.test(car)) throw new InvalidDidError(car);
-  assertCarDeleteMode(mode);
-  const opening = await readOpening(ctx, car);
-  const log = await ctx.directory.auditLog(car);
+  const { opening, log, eras } = await inspect(ctx, car, mode);
   const head = log.at(-1)!;
   if (head.operation.type === "plc_tombstone") throw new DeactivatedError(car);
-  const eras = erasOf(log);
   const current = eras.at(-1);
   if (
     current === undefined ||
@@ -235,25 +293,27 @@ export async function deleteCar(ctx: CarsContext, args: DeleteCarArgs): Promise<
 /**
  * Finishes a PendingCarDeletion without signing again. Done when the verified head is already
  * this tombstone; CarDeleteIncompleteError `car_delete_stale` when the head moved past the cid it
- * was signed against (call deleteCar again); otherwise it submits the stored tombstone, with
- * deleteCar's errors.
+ * was signed against (with `appliedMode` when another tombstone deleted the car; else call
+ * deleteCar again); otherwise it submits the stored tombstone, with deleteCar's errors.
  */
 export async function resumeCarDelete(
   ctx: Pick<CarsContext, "directory">,
   pending: PendingCarDeletion
 ): Promise<CarDeletion> {
-  let headCid: string;
+  let head: AuditEntry;
   try {
-    headCid = (await ctx.directory.auditLog(pending.car)).at(-1)!.cid;
+    head = (await ctx.directory.auditLog(pending.car)).at(-1)!;
   } catch (err) {
     throw new CarDeleteIncompleteError(pending, err);
   }
-  if (headCid === computeCid(pending.signedTombstone)) return deleted(pending);
-  if (headCid !== pending.prevCid) {
+  const ours = computeCid(pending.signedTombstone);
+  if (head.cid === ours) return deleted(pending);
+  if (head.cid !== pending.prevCid) {
     throw new CarDeleteIncompleteError(
       pending,
-      new HeadMovedError(`head is ${headCid}; the tombstone was signed against ${pending.prevCid}`),
-      "car_delete_stale"
+      new HeadMovedError(`head is ${head.cid}; the tombstone was signed against ${pending.prevCid}`),
+      "car_delete_stale",
+      otherTombstone(head, ours)
     );
   }
   return submit(ctx.directory, pending);

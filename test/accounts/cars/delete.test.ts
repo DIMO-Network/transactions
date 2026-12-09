@@ -4,6 +4,7 @@ import {
   CarDeleteIncompleteError,
   deleteCar,
   type PendingCarDeletion,
+  previewCarDelete,
   resumeCarDelete,
 } from "../../../src/accounts/cars/index.js";
 import {
@@ -22,6 +23,7 @@ import {
   UsageError,
 } from "../../../src/accounts/errors.js";
 import {
+  k1Signer,
   signedVector,
   vector,
   VECTOR_CAR_REVOKE_SINCE_SALT,
@@ -243,17 +245,148 @@ describe("a deletion is resumable and never signs twice", () => {
     const err = await resumeCarDelete(ctx, pending).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(CarDeleteIncompleteError);
     expect((err as CarDeleteIncompleteError).code).toBe("car_delete_stale");
+    expect((err as CarDeleteIncompleteError).appliedMode).toBe("soft");
     expect(directory.submit).not.toHaveBeenCalled();
   });
 
-  it("a directory refusal (400, e.g. effectiveAt now out of its 5-minute window) is car_delete_stale", async () => {
+  it("a late resume (effectiveAt now out of the directory's 5-minute window) is car_delete_clock_skew", async () => {
     const { ctx, directory, pending } = await failedOnce();
     directory.submit.mockRejectedValueOnce(
-      new DirectoryRejectedError("effectiveAt must be within 5m0s of the directory clock")
+      new DirectoryRejectedError("invalid transition: effectiveAt must be within 5m0s of the directory clock")
     );
+    const late = await resumeCarDelete(ctx, pending).catch((e: unknown) => e);
+    expect((late as CarDeleteIncompleteError).code).toBe("car_delete_clock_skew");
+    expect((late as CarDeleteIncompleteError).appliedMode).toBeUndefined();
+  });
+
+  it("any other directory refusal (400) is car_delete_stale", async () => {
+    const { ctx, directory, pending } = await failedOnce();
+    directory.submit.mockRejectedValueOnce(new DirectoryRejectedError("invalid update operation: something else"));
     const err = await resumeCarDelete(ctx, pending).catch((e: unknown) => e);
     expect((err as CarDeleteIncompleteError).code).toBe("car_delete_stale");
     expect((err as Error).cause).toBeInstanceOf(DirectoryRejectedError);
     expect(computeCid(pending.signedTombstone)).toBe(vector("car-tombstone-hard").cid);
+  });
+});
+
+describe("previewCarDelete: what a delete would do, read-only", () => {
+  it("hard after the owner's revoke_since: active, era 0 retained; nothing signed or submitted", async () => {
+    const { ctx, directory, signers } = await vectorCarCtx({
+      ops: ["car-genesis-k1-custody", "car-revoke-since"],
+      openings: [ERA0, ERA1_AFTER_REVOKE],
+      custody: ["88"],
+    });
+    expect(await previewCarDelete(ctx, { car: VECTOR_CAR, mode: "hard" })).toEqual({
+      state: "active",
+      priorErasRetained: [0],
+    });
+    expect(signers[0]!.sign).not.toHaveBeenCalled();
+    expect(directory.submit).not.toHaveBeenCalled();
+  });
+
+  it("soft retains nothing to report and reads no commit log", async () => {
+    const { ctx, orgHost } = await vectorCarCtx({
+      ops: ["car-genesis-k1-custody", "car-revoke-since"],
+      openings: [ERA0, ERA1_AFTER_REVOKE],
+      custody: ["88"],
+    });
+    expect(await previewCarDelete(ctx, { car: VECTOR_CAR, mode: "soft" })).toEqual({
+      state: "active",
+      priorErasRetained: [],
+    });
+    expect(orgHost.listCommits).not.toHaveBeenCalled();
+  });
+
+  it("reports the state of a car that cannot be deleted: sold, deleted, unfinished", async () => {
+    const sold = await vectorCarCtx({ ops: ["car-genesis-k1-custody", "car-transfer"], openings: [ERA0] });
+    expect(await previewCarDelete(sold.ctx, { car: VECTOR_CAR, mode: "hard" })).toEqual({
+      state: "sold",
+      priorErasRetained: [],
+    });
+    const gone = await vectorCarCtx({ ops: ["car-genesis-k1-custody", "car-tombstone-hard"], openings: [ERA0] });
+    expect((await previewCarDelete(gone.ctx, { car: VECTOR_CAR, mode: "hard" })).state).toBe("deleted-hard");
+    const plain = await vectorCarCtx({ ops: ["car-genesis-k1-custody", "car-tombstone-plain"], openings: [ERA0] });
+    expect((await previewCarDelete(plain.ctx, { car: VECTOR_CAR, mode: "hard" })).state).toBe("deleted-soft");
+    const unknown = await vectorCarCtx({ ops: [] });
+    await unknown.ctx.orgHost.putRecord(
+      PERSON,
+      "network.dimo.org.vehicleControl",
+      "did:dimo:dddddddddddddddddddddddd",
+      ERA0
+    );
+    expect(await previewCarDelete(unknown.ctx, { car: "did:dimo:dddddddddddddddddddddddd", mode: "soft" })).toEqual({
+      state: "unfinished",
+      priorErasRetained: [],
+    });
+  });
+
+  it("a commit log the host will not serve makes priorErasRetained unknown (null), never an error", async () => {
+    const { ctx, orgHost } = await vectorCarCtx({
+      ops: ["car-genesis-k1-custody", "car-revoke-since"],
+      openings: [ERA0, ERA1_AFTER_REVOKE],
+      custody: ["88"],
+    });
+    orgHost.listCommits.mockRejectedValueOnce(new Error("org host down"));
+    expect(await previewCarDelete(ctx, { car: VECTOR_CAR, mode: "hard" })).toEqual({
+      state: "active",
+      priorErasRetained: null,
+    });
+  });
+});
+
+describe("deleteCar: hardening", () => {
+  it("a commit log the host will not serve does not block a hard delete: priorErasRetained is null", async () => {
+    const { ctx, directory, orgHost } = await vectorCarCtx({
+      ops: ["car-genesis-k1-custody", "car-revoke-since"],
+      openings: [ERA0, ERA1_AFTER_REVOKE],
+      custody: ["88"],
+    });
+    orgHost.listCommits.mockRejectedValueOnce(new Error("org host down"));
+    const res = await deleteCar(ctx, { car: VECTOR_CAR, mode: "hard" });
+    expect(res.priorErasRetained).toBeNull();
+    expect(submitted(directory)).toEqual([signedVector("car-revoke-since-tombstone-hard")]);
+  });
+
+  it("an era start with a sub-millisecond fraction rounds effectiveAt up to the next whole second", async () => {
+    const seller = k1Signer("66".repeat(32));
+    const t = { ...vector("car-transfer").unsigned, effectiveAt: "2026-06-01T00:00:00.0000001Z" };
+    const transfer = { ...t, sig: await seller.sign(encodeSigningPayload(t)) };
+    const { ctx, directory } = await vectorCarCtx({
+      ops: ["car-genesis-k1-custody"],
+      extra: [transfer],
+      person: BUYER,
+      openings: [BUYER_ERA1],
+      custody: ["77"],
+      now: new Date("2026-05-31T23:59:00Z"),
+    });
+    await deleteCar(ctx, { car: VECTOR_CAR, mode: "soft" });
+    expect(submitted(directory)[0]!.effectiveAt).toBe("2026-06-01T00:00:01Z");
+  });
+
+  it("the directory's out-of-window effectiveAt is car_delete_clock_skew, not stale, and says to pass clockOffsetMs", async () => {
+    const { ctx, directory } = await vectorCarCtx({ ops: ["car-genesis-k1-custody"], openings: [ERA0] });
+    directory.submit.mockRejectedValueOnce(
+      new DirectoryRejectedError("invalid transition: effectiveAt must be within 5m0s of the directory clock")
+    );
+    const err = await deleteCar(ctx, { car: VECTOR_CAR, mode: "hard" }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(CarDeleteIncompleteError);
+    expect((err as CarDeleteIncompleteError).code).toBe("car_delete_clock_skew");
+    expect((err as Error).message).toMatch(/clockOffsetMs/);
+  });
+
+  it("another tombstone applied first: car_delete_stale names the mode it applied with (hard asked, soft applied)", async () => {
+    const { ctx, directory } = await vectorCarCtx({ ops: ["car-genesis-k1-custody"], openings: [ERA0] });
+    const key = (await ctx.custody.keys())[0]!;
+    const real = directory.submit.getMockImplementation()!;
+    // A concurrent soft delete lands between deleteCar's read and its submit.
+    directory.submit.mockImplementationOnce(async (did: string, op: Operation) => {
+      const other = buildCarTombstone(op.prev!, new Date("2026-12-08T11:59:58Z"), "soft");
+      await real(did, { ...other, sig: await key.sign(encodeSigningPayload(other)) });
+      return real(did, op);
+    });
+    const err = await deleteCar(ctx, { car: VECTOR_CAR, mode: "hard" }).catch((e: unknown) => e);
+    expect((err as CarDeleteIncompleteError).code).toBe("car_delete_stale");
+    expect((err as CarDeleteIncompleteError).appliedMode).toBe("soft");
+    expect((err as Error).message).toMatch(/soft/);
   });
 });

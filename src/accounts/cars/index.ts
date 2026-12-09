@@ -22,10 +22,12 @@ export { addCar, type CarEntry, type CarState, finishCar, listCars, VEHICLE_CONT
 export {
   type CarDeleteIncompleteCode,
   CarDeleteIncompleteError,
+  type CarDeletePreview,
   type CarDeletion,
   deleteCar,
   type DeleteCarArgs,
   type PendingCarDeletion,
+  previewCarDelete,
   resumeCarDelete,
 } from "./delete.js";
 export { blockingCars, type CarsGateContext } from "./gate.js";
