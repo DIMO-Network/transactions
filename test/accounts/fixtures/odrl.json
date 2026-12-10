@@ -1,0 +1,328 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "minimal",
+      "uri": "at://did:dimo:bzpy22ybsc6kc2rnb2ts5sg5/network.dimo.delegation/3kminimal0001",
+      "record": {
+        "$type": "network.dimo.delegation",
+        "from": "did:dimo:bzpy22ybsc6kc2rnb2ts5sg5",
+        "to": "did:dimo:jz3u26dfoc6wfi2bf5n3l6md",
+        "basis": null,
+        "covers": {
+          "vehicle": "did:dimo:kywzyh2cydvybgcx3pevq3hm"
+        },
+        "abilities": [
+          "telemetry:read"
+        ],
+        "dataWindow": {},
+        "validity": {
+          "from": "2026-01-01T00:00:00Z"
+        },
+        "redelegate": {
+          "mode": "none"
+        },
+        "createdAt": "2026-01-01T00:00:00Z"
+      },
+      "odrl": {
+        "@context": [
+          "http://www.w3.org/ns/odrl.jsonld",
+          "https://schema.dimo.zone/odrl/v1"
+        ],
+        "@type": "Agreement",
+        "uid": "at://did:dimo:bzpy22ybsc6kc2rnb2ts5sg5/network.dimo.delegation/3kminimal0001",
+        "profile": "https://schema.dimo.zone/odrl/v1",
+        "assigner": "did:dimo:bzpy22ybsc6kc2rnb2ts5sg5",
+        "assignee": "did:dimo:jz3u26dfoc6wfi2bf5n3l6md",
+        "permission": [
+          {
+            "target": "did:dimo:kywzyh2cydvybgcx3pevq3hm",
+            "@type": "Asset",
+            "action": [
+              "dimo:telemetry.read"
+            ],
+            "constraint": [
+              {
+                "leftOperand": "dateTime",
+                "operator": "gteq",
+                "rightOperand": "2026-01-01T00:00:00Z"
+              }
+            ]
+          }
+        ],
+        "dimo:redelegate": {
+          "mode": "none"
+        },
+        "dcterms:issued": "2026-01-01T00:00:00Z"
+      }
+    },
+    {
+      "name": "with-until",
+      "uri": "at://did:dimo:bzpy22ybsc6kc2rnb2ts5sg5/network.dimo.delegation/3kuntil000001",
+      "record": {
+        "$type": "network.dimo.delegation",
+        "from": "did:dimo:bzpy22ybsc6kc2rnb2ts5sg5",
+        "to": "did:dimo:jz3u26dfoc6wfi2bf5n3l6md",
+        "basis": null,
+        "covers": {
+          "vehicle": "did:dimo:kywzyh2cydvybgcx3pevq3hm"
+        },
+        "abilities": [
+          "telemetry:read",
+          "location:approximate"
+        ],
+        "dataWindow": {},
+        "validity": {
+          "from": "2026-01-01T00:00:00Z",
+          "to": "2027-01-01T00:00:00Z"
+        },
+        "redelegate": {
+          "mode": "none"
+        },
+        "createdAt": "2026-01-01T00:00:00Z"
+      },
+      "odrl": {
+        "@context": [
+          "http://www.w3.org/ns/odrl.jsonld",
+          "https://schema.dimo.zone/odrl/v1"
+        ],
+        "@type": "Agreement",
+        "uid": "at://did:dimo:bzpy22ybsc6kc2rnb2ts5sg5/network.dimo.delegation/3kuntil000001",
+        "profile": "https://schema.dimo.zone/odrl/v1",
+        "assigner": "did:dimo:bzpy22ybsc6kc2rnb2ts5sg5",
+        "assignee": "did:dimo:jz3u26dfoc6wfi2bf5n3l6md",
+        "permission": [
+          {
+            "target": "did:dimo:kywzyh2cydvybgcx3pevq3hm",
+            "@type": "Asset",
+            "action": [
+              "dimo:telemetry.read",
+              "dimo:location.approximate"
+            ],
+            "constraint": [
+              {
+                "leftOperand": "dateTime",
+                "operator": "gteq",
+                "rightOperand": "2026-01-01T00:00:00Z"
+              },
+              {
+                "leftOperand": "dateTime",
+                "operator": "lteq",
+                "rightOperand": "2027-01-01T00:00:00Z"
+              }
+            ]
+          }
+        ],
+        "dimo:redelegate": {
+          "mode": "none"
+        },
+        "dcterms:issued": "2026-01-01T00:00:00Z"
+      }
+    },
+    {
+      "name": "with-purpose-and-client",
+      "uri": "at://did:dimo:bzpy22ybsc6kc2rnb2ts5sg5/network.dimo.delegation/3kpurpose0001",
+      "record": {
+        "$type": "network.dimo.delegation",
+        "from": "did:dimo:bzpy22ybsc6kc2rnb2ts5sg5",
+        "to": "did:dimo:jz3u26dfoc6wfi2bf5n3l6md",
+        "basis": null,
+        "covers": {
+          "vehicle": "did:dimo:kywzyh2cydvybgcx3pevq3hm"
+        },
+        "abilities": [
+          "telemetry:read"
+        ],
+        "dataWindow": {},
+        "validity": {
+          "from": "2026-01-01T00:00:00Z",
+          "to": "2026-07-01T00:00:00Z"
+        },
+        "redelegate": {
+          "mode": "none"
+        },
+        "purpose": "fleet-insurance",
+        "clientAllowlist": [
+          "0x1111111111111111111111111111111111111111",
+          "0x2222222222222222222222222222222222222222"
+        ],
+        "createdAt": "2026-01-01T00:00:00Z"
+      },
+      "odrl": {
+        "@context": [
+          "http://www.w3.org/ns/odrl.jsonld",
+          "https://schema.dimo.zone/odrl/v1"
+        ],
+        "@type": "Agreement",
+        "uid": "at://did:dimo:bzpy22ybsc6kc2rnb2ts5sg5/network.dimo.delegation/3kpurpose0001",
+        "profile": "https://schema.dimo.zone/odrl/v1",
+        "assigner": "did:dimo:bzpy22ybsc6kc2rnb2ts5sg5",
+        "assignee": "did:dimo:jz3u26dfoc6wfi2bf5n3l6md",
+        "permission": [
+          {
+            "target": "did:dimo:kywzyh2cydvybgcx3pevq3hm",
+            "@type": "Asset",
+            "action": [
+              "dimo:telemetry.read"
+            ],
+            "constraint": [
+              {
+                "leftOperand": "dateTime",
+                "operator": "gteq",
+                "rightOperand": "2026-01-01T00:00:00Z"
+              },
+              {
+                "leftOperand": "dateTime",
+                "operator": "lteq",
+                "rightOperand": "2026-07-01T00:00:00Z"
+              },
+              {
+                "leftOperand": "purpose",
+                "operator": "eq",
+                "rightOperand": "fleet-insurance"
+              },
+              {
+                "leftOperand": "dimo:client",
+                "operator": "isAnyOf",
+                "rightOperand": [
+                  "0x1111111111111111111111111111111111111111",
+                  "0x2222222222222222222222222222222222222222"
+                ]
+              }
+            ]
+          }
+        ],
+        "dimo:redelegate": {
+          "mode": "none"
+        },
+        "dcterms:issued": "2026-01-01T00:00:00Z"
+      }
+    },
+    {
+      "name": "all-read-abilities",
+      "uri": "at://did:dimo:bzpy22ybsc6kc2rnb2ts5sg5/network.dimo.delegation/3kallread0001",
+      "record": {
+        "$type": "network.dimo.delegation",
+        "from": "did:dimo:bzpy22ybsc6kc2rnb2ts5sg5",
+        "to": "did:dimo:jz3u26dfoc6wfi2bf5n3l6md",
+        "basis": null,
+        "covers": {
+          "vehicle": "did:dimo:kywzyh2cydvybgcx3pevq3hm"
+        },
+        "abilities": [
+          "telemetry:read",
+          "location:precise",
+          "location:approximate",
+          "events:read",
+          "documents:read",
+          "raw:read"
+        ],
+        "dataWindow": {},
+        "validity": {
+          "from": "2026-01-01T00:00:00Z"
+        },
+        "redelegate": {
+          "mode": "none"
+        },
+        "createdAt": "2026-01-01T00:00:00Z"
+      },
+      "odrl": {
+        "@context": [
+          "http://www.w3.org/ns/odrl.jsonld",
+          "https://schema.dimo.zone/odrl/v1"
+        ],
+        "@type": "Agreement",
+        "uid": "at://did:dimo:bzpy22ybsc6kc2rnb2ts5sg5/network.dimo.delegation/3kallread0001",
+        "profile": "https://schema.dimo.zone/odrl/v1",
+        "assigner": "did:dimo:bzpy22ybsc6kc2rnb2ts5sg5",
+        "assignee": "did:dimo:jz3u26dfoc6wfi2bf5n3l6md",
+        "permission": [
+          {
+            "target": "did:dimo:kywzyh2cydvybgcx3pevq3hm",
+            "@type": "Asset",
+            "action": [
+              "dimo:telemetry.read",
+              "dimo:location.precise",
+              "dimo:location.approximate",
+              "dimo:events.read",
+              "dimo:documents.read",
+              "dimo:raw.read"
+            ],
+            "constraint": [
+              {
+                "leftOperand": "dateTime",
+                "operator": "gteq",
+                "rightOperand": "2026-01-01T00:00:00Z"
+              }
+            ]
+          }
+        ],
+        "dimo:redelegate": {
+          "mode": "none"
+        },
+        "dcterms:issued": "2026-01-01T00:00:00Z"
+      }
+    },
+    {
+      "name": "validity-subsecond",
+      "uri": "at://did:dimo:bzpy22ybsc6kc2rnb2ts5sg5/network.dimo.delegation/3ksubsecond01",
+      "record": {
+        "$type": "network.dimo.delegation",
+        "from": "did:dimo:bzpy22ybsc6kc2rnb2ts5sg5",
+        "to": "did:dimo:jz3u26dfoc6wfi2bf5n3l6md",
+        "basis": null,
+        "covers": {
+          "vehicle": "did:dimo:kywzyh2cydvybgcx3pevq3hm"
+        },
+        "abilities": [
+          "telemetry:read"
+        ],
+        "dataWindow": {},
+        "validity": {
+          "from": "2026-03-04T05:06:07.123Z",
+          "to": "2026-09-04T05:06:07.123Z"
+        },
+        "redelegate": {
+          "mode": "none"
+        },
+        "createdAt": "2026-03-04T05:06:07.123Z"
+      },
+      "odrl": {
+        "@context": [
+          "http://www.w3.org/ns/odrl.jsonld",
+          "https://schema.dimo.zone/odrl/v1"
+        ],
+        "@type": "Agreement",
+        "uid": "at://did:dimo:bzpy22ybsc6kc2rnb2ts5sg5/network.dimo.delegation/3ksubsecond01",
+        "profile": "https://schema.dimo.zone/odrl/v1",
+        "assigner": "did:dimo:bzpy22ybsc6kc2rnb2ts5sg5",
+        "assignee": "did:dimo:jz3u26dfoc6wfi2bf5n3l6md",
+        "permission": [
+          {
+            "target": "did:dimo:kywzyh2cydvybgcx3pevq3hm",
+            "@type": "Asset",
+            "action": [
+              "dimo:telemetry.read"
+            ],
+            "constraint": [
+              {
+                "leftOperand": "dateTime",
+                "operator": "gteq",
+                "rightOperand": "2026-03-04T05:06:07.123Z"
+              },
+              {
+                "leftOperand": "dateTime",
+                "operator": "lteq",
+                "rightOperand": "2026-09-04T05:06:07.123Z"
+              }
+            ]
+          }
+        ],
+        "dimo:redelegate": {
+          "mode": "none"
+        },
+        "dcterms:issued": "2026-03-04T05:06:07.123Z"
+      }
+    }
+  ]
+}
