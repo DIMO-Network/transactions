@@ -31,6 +31,7 @@ import {
   signedVector,
   VECTOR_CAR_MOVE_SALT,
   VECTOR_CAR_RESALE_SALT,
+  VECTOR_CAR_SALT,
   VECTOR_CAR_TRANSFER_SALT,
 } from "../helpers.js";
 
@@ -183,13 +184,55 @@ describe("buildCarMove and buildCarTransfer: Go's vectors, byte for byte, and Go
   }
 
   const other = { controller: did("genesis-wallet-k1-signing-alias"), salt: VECTOR_CAR_MOVE_SALT };
+  /** The car's log up to `head`, as buildCarMove reads it (a move's commitment is held to the whole log). */
+  const logTo = (...names: string[]) => names.map((n) => signedVector(n) as UnsignedOperation);
   it.each([
-    ["car-move", "car-genesis-k1-custody", 0],
-    ["car-transfer-move", "car-transfer", 1],
+    ["car-move", ["car-genesis-k1-custody"], 0],
+    ["car-transfer-move", ["car-genesis-k1-custody", "car-transfer"], 1],
     // The head carries the erasable marker; the move must not.
-    ["car-transfer-erasable-move", "car-transfer-erasable", 1],
-  ] as const)("buildCarMove reproduces %s (after %s, era %d)", async (name, prev, era) => {
-    await expectVector(buildCarMove(args(name, prev, { ...other, era })), name);
+    ["car-transfer-erasable-move", ["car-genesis-k1-custody", "car-transfer-erasable"], 1],
+  ] as const)("buildCarMove reproduces %s (after %j, era %d)", async (name, log, era) => {
+    await expectVector(buildCarMove({ ...args(name, log.at(-1)!, { ...other, era }), log: logTo(...log) }), name);
+  });
+
+  describe("car-move-back-to-genesis-commitment: a move to a commitment the log has held", () => {
+    const back = named("car-move-back-to-genesis-commitment");
+    const moveBack = {
+      did: CAR,
+      head: signedVector("car-move") as Operation,
+      prev: named("car-move").cid,
+      rotationKeys: [...back.unsigned.rotationKeys],
+      // The owner's genesis opening: the commitment car-genesis-k1-custody carried.
+      controlCommitment: controlCommitment({ controller: did("genesis-wallet-only"), era: 0, salt: VECTOR_CAR_SALT }),
+      effectiveAt: back.unsigned.effectiveAt!,
+    } satisfies CarCustodyChange;
+
+    it("is refused with the whole log (did-directory ValidateMoveCommitment): commitment_invalid, before anything is signed", () => {
+      expect(moveBack.controlCommitment).toBe(named("car-genesis-k1-custody").unsigned.controlCommitment);
+      let err: unknown;
+      try {
+        buildCarMove({ ...moveBack, log: logTo("car-genesis-k1-custody", "car-move") });
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(PolicyError);
+      expect((err as PolicyError).code).toBe("commitment_invalid");
+      expect((err as Error).message).toMatch(/already held/);
+      // Any earlier operation's commitment is refused, not only the era's: here the sale's.
+      const sold = { ...args("car-transfer-move", "car-transfer", { ...other, era: 1 }) };
+      const genesisCommitment = named("car-genesis-k1-custody").unsigned.controlCommitment!;
+      expect(() =>
+        buildCarMove({
+          ...sold,
+          controlCommitment: genesisCommitment,
+          log: logTo("car-genesis-k1-custody", "car-transfer"),
+        })
+      ).toThrow(/already held/);
+    });
+
+    it("passes every rule that sees only the head: with the head alone for its log it is Go's vector, byte for byte", async () => {
+      await expectVector(buildCarMove({ ...moveBack, log: logTo("car-move") }), "car-move-back-to-genesis-commitment");
+    });
   });
 
   const buyer = { controller: did("genesis-wallet-r1-signing"), era: 1, salt: VECTOR_CAR_TRANSFER_SALT };
@@ -220,7 +263,10 @@ describe("buildCarMove and buildCarTransfer: Go's vectors, byte for byte, and Go
     expect(PRIOR_ERA_SERVICE_ID).toBe("dimo_prior_era");
     expect(PRIOR_ERA_SERVICE_TYPE).toBe("DimoPriorEraMode");
     expect(
-      buildCarMove(args("car-transfer-erasable-move", "car-transfer-erasable", { ...other, era: 1 })).services
+      buildCarMove({
+        ...args("car-transfer-erasable-move", "car-transfer-erasable", { ...other, era: 1 }),
+        log: logTo("car-genesis-k1-custody", "car-transfer-erasable"),
+      }).services
     ).toEqual({});
   });
 
@@ -235,7 +281,7 @@ describe("buildCarMove and buildCarTransfer: Go's vectors, byte for byte, and Go
   describe("refusals, before anything is signed", () => {
     const moveArgs = args("car-move", "car-genesis-k1-custody", { ...other, era: 0 });
     const both: [string, (a: CarCustodyChange) => UnsignedOperation][] = [
-      ["buildCarMove", buildCarMove],
+      ["buildCarMove", (a) => buildCarMove({ ...a, log: logTo("car-genesis-k1-custody") })],
       ["buildCarTransfer", (a) => buildCarTransfer({ ...a, priorEra: "protected" })],
     ];
     const policy = (f: () => unknown): PolicyErrorCode | undefined => {
@@ -291,17 +337,25 @@ describe("buildCarMove and buildCarTransfer: Go's vectors, byte for byte, and Go
 
     it("buildCarMove: a head the directory would not see as the same state (methods, aliases, services) is refused", () => {
       const head = signedVector("car-genesis-k1-custody");
-      expect(policy(() => buildCarMove({ ...moveArgs, head: { ...head, alsoKnownAs: ["at://x"] } }))).toBe(
+      expect(policy(() => buildCarMove({ ...moveArgs, head: { ...head, alsoKnownAs: ["at://x"] }, log: [head] }))).toBe(
         "aliases_not_allowed"
       );
       expect(
         policy(() =>
-          buildCarMove({ ...moveArgs, head: { ...head, verificationMethods: { a: moveArgs.rotationKeys[0]! } } })
+          buildCarMove({
+            ...moveArgs,
+            head: { ...head, verificationMethods: { a: moveArgs.rotationKeys[0]! } },
+            log: [head],
+          })
         )
       ).toBe("controlled_has_methods");
       expect(
         policy(() =>
-          buildCarMove({ ...moveArgs, head: { ...head, services: { s: { type: "t", endpoint: "https://x" } } } })
+          buildCarMove({
+            ...moveArgs,
+            head: { ...head, services: { s: { type: "t", endpoint: "https://x" } } },
+            log: [head],
+          })
         )
       ).toBe("services_not_allowed");
     });

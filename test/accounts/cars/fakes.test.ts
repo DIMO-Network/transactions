@@ -11,7 +11,10 @@ import {
   type UnsignedOperation,
 } from "../../../src/accounts/core/index.js";
 import { DirectoryRejectedError, HeadMovedError } from "../../../src/accounts/errors.js";
-import { k1Signer } from "../helpers.js";
+import { k1Signer, signedVector, vector } from "../helpers.js";
+
+/** The account the vector moves hand the car to. */
+const OTHER_ACCOUNT = vector("genesis-wallet-k1-signing-alias").did;
 import {
   account,
   BUYER,
@@ -45,6 +48,7 @@ describe("the fake directory refuses as did-directory does (internal/handlers/va
         rotationKeys: [k1Signer("ab".repeat(32)).didKey],
         controlCommitment: controlCommitment({ controller: PERSON, era: 0, salt: "B".repeat(42) + "A" }),
         effectiveAt,
+        log: [genesis],
       });
     return { directory, did, key, sign, genesis, move };
   }
@@ -93,6 +97,7 @@ describe("the fake directory refuses as did-directory does (internal/handlers/va
         rotationKeys: [k1Signer("ab".repeat(32)).didKey],
         controlCommitment: controlCommitment({ controller: BUYER, era: 1, salt: "C".repeat(42) + "A" }),
         effectiveAt,
+        log: directory.logs.get(VECTOR_CAR)!,
       });
       return { ...u, sig: await signers[0]!.sign(encodeSigningPayload(u)) };
     };
@@ -102,5 +107,18 @@ describe("the fake directory refuses as did-directory does (internal/handlers/va
     await expect(directory.submit(VECTOR_CAR, await move("2026-06-01T00:00:01Z"))).resolves.toMatchObject({
       did: VECTOR_CAR,
     });
+  });
+
+  it("a move to a commitment the log has held is refused, after the time rules (ValidateMoveCommitment)", async () => {
+    const { directory } = await vectorCarCtx({
+      ops: ["car-genesis-k1-custody", "car-move"],
+      person: OTHER_ACCOUNT,
+      custody: ["aa"],
+      now: new Date("2026-08-01T00:00:00Z"),
+    });
+    await expect(directory.submit(VECTOR_CAR, signedVector("car-move-back-to-genesis-commitment"))).rejects.toThrow(
+      "invalid transition: dimo_move must set a controlCommitment the DID has never held: this one was already held, and an opening of it would verify again"
+    );
+    expect(directory.logs.get(VECTOR_CAR)).toHaveLength(2);
   });
 });

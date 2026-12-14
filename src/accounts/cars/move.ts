@@ -426,6 +426,7 @@ export async function moveCar(
     rotationKeys: [custody.didKey],
     controlCommitment: commitment,
     effectiveAt: custodyChangeAt(now, current.start),
+    log: log.map((e) => e.operation),
   });
   const signed = { ...unsigned, sig: await key.sign(encodeSigningPayload(unsigned)) };
   await submitCustodyChange(from, car, signed);

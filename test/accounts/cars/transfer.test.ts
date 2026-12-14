@@ -350,6 +350,7 @@ describe("the three-step sale", () => {
       rotationKeys: [k1Signer("ab".repeat(32)).didKey],
       controlCommitment: controlCommitment({ controller: THIRD, era: 0, salt: "A".repeat(43) }),
       effectiveAt: "2026-11-30T12:00:00Z",
+      log: [genesis],
     });
     const move = { ...unsignedMove, sig: await seller.keys.made[0]!.sign(encodeSigningPayload(unsignedMove)) };
     const realSubmit = directory.submit.getMockImplementation()!;

@@ -539,6 +539,32 @@ describe("moveCar", () => {
   });
 });
 
+describe("moveCar never commits a commitment the car's log has held (did-directory ValidateMoveCommitment)", () => {
+  it("a move back draws a fresh salt: the old account's genesis opening is never committed to again", async () => {
+    const { a, b, car, directory } = await twoAccounts();
+    const genesisOpening = a.orgHost.store.get(VEHICLE_CONTROL)!.get(car)!.record as ControlOpening;
+    await moveCar(a.ctx, b.ctx, car);
+    const bOpening = b.orgHost.store.get(VEHICLE_CONTROL)!.get(car)!.record as ControlOpening;
+
+    // A still holds its era-0 opening, and the era is still 0: only a fresh salt keeps the move back
+    // off the genesis commitment the log already carries.
+    expect(await moveCar(b.ctx, a.ctx, car)).toMatchObject({ era: 0 });
+    const back = a.orgHost.store.get(VEHICLE_CONTROL)!.get(car)!.record as ControlOpening;
+    expect(back).toMatchObject({ controller: PERSON, era: 0 });
+    expect(back.salt).not.toBe(genesisOpening.salt);
+
+    // And A moves it on again, then B takes it back: every commitment the log carries is new.
+    await moveCar(a.ctx, b.ctx, car);
+    await moveCar(b.ctx, a.ctx, car);
+    const log = directory.logs.get(car)!;
+    expect(log.map((op) => op.type)).toEqual(["plc_operation", "dimo_move", "dimo_move", "dimo_move", "dimo_move"]);
+    const commitments = log.map((op) => op.controlCommitment);
+    expect(new Set(commitments).size).toBe(commitments.length);
+    expect(commitments[1]).toBe(controlCommitment(bOpening));
+    expect(await listCars(a.ctx)).toEqual([{ did: car, finished: true, state: "active" }]);
+  });
+});
+
 describe("moveCar refuses", () => {
   it("refuses when from is not the controller", async () => {
     // A moved the car to B, then tries to move it again, to a third account.

@@ -193,14 +193,25 @@ function custodyChange(type: "dimo_move" | "dimo_transfer", a: CarCustodyChange)
  * custody rotated to that account's key. The head's custody key signs it. The directory requires
  * the same state as the head apart from custody, so the head must be a plain car (no methods,
  * aliases or services; a prior-era marker the head carries is not copied: the move must not
- * carry it). Both accounts' consent is the client's to check: the new custody key's
- * acceptance (custodyAcceptanceText, kind "move"). Throws InvalidDidError, DeactivatedError (the
- * head is the car's tombstone), PolicyError (`commitment_invalid`, `prev_invalid`,
- * `rotation_locked`, `key_invalid`, `controlled_has_methods`, `aliases_not_allowed`,
- * `services_not_allowed`) or EncodingError `time_invalid`.
+ * carry it). `log` is the car's operations, oldest first, up to and including `head`: the
+ * directory refuses a move to any commitment an operation of the log carried
+ * (ValidateMoveCommitment), since an opening of it would verify again (a move back to an era's
+ * earlier commitment revives its old holder's opening and grants); so does this builder,
+ * PolicyError `commitment_invalid`. Draw a fresh salt for every move. Both accounts' consent is
+ * the client's to check: the new custody key's acceptance (custodyAcceptanceText, kind "move").
+ * Throws InvalidDidError, DeactivatedError (the head is the car's tombstone), PolicyError
+ * (`commitment_invalid`, `prev_invalid`, `rotation_locked`, `key_invalid`,
+ * `controlled_has_methods`, `aliases_not_allowed`, `services_not_allowed`) or EncodingError
+ * `time_invalid`.
  */
-export function buildCarMove(a: CarCustodyChange): UnsignedOperation {
+export function buildCarMove(a: CarCustodyChange & { log: readonly UnsignedOperation[] }): UnsignedOperation {
   const op = custodyChange("dimo_move", a);
+  if (a.log.some((o) => o.controlCommitment === a.controlCommitment)) {
+    throw new PolicyError(
+      "commitment_invalid",
+      "a dimo_move must set a controlCommitment the car has never held: this one was already held, and an opening of it would verify again"
+    );
+  }
   if (Object.keys(a.head.verificationMethods).length > 0) {
     throw new PolicyError("controlled_has_methods", "a controlled DID has no verification methods");
   }

@@ -79,10 +79,22 @@ function transitionRefusal(log: readonly Operation[], op: Operation, now: Date):
 }
 
 /**
+ * did-directory's ValidateMoveCommitment, run after the transition rules: a dimo_move's
+ * commitment must be one no operation of the log carried. The refusal's text, or undefined.
+ */
+function moveCommitmentRefusal(log: readonly Operation[], op: Operation): string | undefined {
+  if (op.type !== "dimo_move" || op.controlCommitment === undefined) return undefined;
+  return log.some((o) => o.controlCommitment === op.controlCommitment)
+    ? "dimo_move must set a controlCommitment the DID has never held: this one was already held, and an opening of it would verify again"
+    : undefined;
+}
+
+/**
  * An in-memory directory: logs per DID. submit checks an update in did-directory's order
  * (internal/handlers/validate.go checkUpdate): a deactivated head (400), prev (409, HeadMovedError),
  * the signature (400), then the transition's time rules (400, transitionRefusal) on its clock
- * `state.now`; each refusal worded as the directory words it. `failSubmit` makes the next submits
+ * `state.now`, then a move's commitment against the whole log (400, moveCommitmentRefusal); each
+ * refusal worded as the directory words it. `failSubmit` makes the next submits
  * throw. `people` are person DIDs it resolves without a log of theirs; resolve throws
  * DeactivatedError for a DID whose log ends in a tombstone, as the real client does on a 410.
  */
@@ -139,7 +151,7 @@ export function fakeDirectory(events: Events, seed: Record<string, Operation[]> 
         if (!signedBy(op, head.rotationKeys)) {
           throw new DirectoryRejectedError("invalid signature: update signature invalid");
         }
-        const refused = transitionRefusal(log, op, state.now());
+        const refused = transitionRefusal(log, op, state.now()) ?? moveCommitmentRefusal(log, op);
         if (refused !== undefined) throw new DirectoryRejectedError(`invalid transition: ${refused}`);
       }
       logs.set(did, [...(log ?? []), op]);
