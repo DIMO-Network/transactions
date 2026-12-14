@@ -100,6 +100,17 @@ export function hardDeleteReach(eras: readonly LogEra[]): number {
 }
 
 /**
+ * Whether a hard delete closing the final era of `eras` covers era `n` (did-directory's
+ * State.EraHardDeleted, on the log's own eras): an era at or after hardDeleteReach, and an era
+ * number `eras` does not hold, whatever the walk says. Nothing can show such an era lies before
+ * the deleted history, so the answer fails safe, as the directory's and dq's do.
+ */
+export function hardDeleteCovers(eras: readonly LogEra[], n: number): boolean {
+  if (eras[n]?.number !== n) return true;
+  return n >= hardDeleteReach(eras);
+}
+
+/**
  * The mode a car's tombstone deleted it with: hard only for the marker exactly as the directory
  * resolves it (the only service, its id, type and endpoint "hard"); anything else is soft.
  */

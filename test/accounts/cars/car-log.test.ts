@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   custodyChangeAt,
   erasOf,
+  hardDeleteCovers,
   hardDeleteReach,
   logState,
   priorEraMode,
@@ -97,6 +98,27 @@ describe("erasOf and the hard-delete walk follow the shared control-state vector
     expect(reach("car-genesis-k1-custody", "car-transfer-erasable", "car-transfer-erasable-resale-protected")).toBe(2);
     expect(reach("car-genesis-k1-custody", "car-transfer-erasable", "car-transfer-erasable-move")).toBe(0);
     expect(hardDeleteReach([])).toBe(0);
+  });
+
+  it("hardDeleteCovers: an era at or after the walk's reach is covered, and an era number the log does not hold too, failing safe (State.EraHardDeleted)", () => {
+    const covers = (names: string[], n: number) => hardDeleteCovers(erasOf(logOf(...names)), n);
+    // A protected sale: the walk stops at era 1, so the seller's era 0 survives.
+    const protectedSale = ["car-genesis-k1-custody", "car-transfer"];
+    expect(covers(protectedSale, 0)).toBe(false);
+    expect(covers(protectedSale, 1)).toBe(true);
+    expect(covers(protectedSale, 2)).toBe(true); // no such era
+    expect(covers(protectedSale, 9)).toBe(true); // no such era
+    // An erasable sale: the walk reaches the genesis, so every era is covered, known or not.
+    const erasableSale = ["car-genesis-k1-custody", "car-transfer-erasable"];
+    for (const n of [0, 1, 2]) expect(covers(erasableSale, n), `era ${n}`).toBe(true);
+    // A protected resale after an erasable sale: eras 0 and 1 survive, era 2 and beyond do not.
+    const resale = ["car-genesis-k1-custody", "car-transfer-erasable", "car-transfer-erasable-resale-protected"];
+    expect([0, 1, 2, 3].map((n) => covers(resale, n))).toEqual([false, false, true, true]);
+    // No eras at all (not a car): nothing can show an era survives.
+    expect(hardDeleteCovers([], 0)).toBe(true);
+    // A number that is not an era number is never one the log holds.
+    expect(covers(protectedSale, -1)).toBe(true);
+    expect(covers(protectedSale, 0.5)).toBe(true);
   });
 });
 

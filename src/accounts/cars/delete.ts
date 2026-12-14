@@ -20,7 +20,7 @@ import {
   InvalidDidError,
   UsageError,
 } from "../errors.js";
-import { ceilSecond, erasOf, hardDeleteReach, type LogEra, logState, tombstoneMode } from "./car-log.js";
+import { ceilSecond, erasOf, hardDeleteCovers, type LogEra, logState, tombstoneMode } from "./car-log.js";
 import { type CarState, openingOf, readOpening, VEHICLE_CONTROL } from "./cars.js";
 import type { CarsContext } from "./index.js";
 
@@ -141,22 +141,26 @@ export class CarDeleteIncompleteError extends AccountSdkError {
   }
 }
 
-/** The earlier eras (before the final one) a hard delete of the final era also erases. */
+/** The earlier eras (before the final one) a hard delete of the final era also erases (hardDeleteCovers). */
 const erasedPriorEras = (eras: readonly LogEra[]): number[] =>
-  eras.slice(hardDeleteReach(eras), -1).map((e) => e.number);
+  eras
+    .slice(0, -1)
+    .filter((e) => hardDeleteCovers(eras, e.number))
+    .map((e) => e.number);
 
 /**
- * The person's earlier eras of `car` that a hard delete keeps: those before the eras it reaches
- * (hardDeleteReach) that an opening of theirs, in any version of their `vehicleControl` record,
- * opens. Reads the repository's commit log only when there are such eras; null when the host will
- * not serve it.
+ * The person's earlier eras of `car` that a hard delete keeps: those it does not cover
+ * (hardDeleteCovers) that an opening of theirs, in any version of their `vehicleControl` record,
+ * opens. An opening of an era number the log does not hold is never reported kept: the delete
+ * covers it, failing safe. Reads the repository's commit log only when there are such eras; null
+ * when the host will not serve it.
  */
 async function ownPriorEras(
   ctx: Pick<CarsContext, "person" | "orgHost">,
   car: string,
   eras: LogEra[]
 ): Promise<number[] | null> {
-  const prior = eras.slice(0, hardDeleteReach(eras));
+  const prior = eras.filter((e) => !hardDeleteCovers(eras, e.number));
   if (prior.length === 0) return [];
   let commits;
   try {
