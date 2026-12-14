@@ -17,7 +17,6 @@ import {
 } from "../../../src/accounts/errors.js";
 import type { OrgHostClient, RepoCommit, StoredRecord } from "../../../src/accounts/orghost/client.js";
 import type { CarCustody } from "../../../src/accounts/signers/turnkey-custody.js";
-import type { Signer } from "../../../src/accounts/signers/types.js";
 import { controlOf, k1Signer, signedVector, vector } from "../helpers.js";
 
 export const PERSON = vector("genesis-wallet-only").did;
@@ -155,13 +154,13 @@ export function fakeOrgHost(events: Events, opts: { registered?: boolean } = {})
   return fake;
 }
 
-/** In-memory custody: deterministic secp256k1 keys, oldest first. */
-export function fakeCustody(): CarCustody & { made: Signer[] } {
-  const made: Signer[] = [];
+/** In-memory custody: deterministic secp256k1 keys, oldest first (`base` keeps two accounts' keys apart). */
+export function fakeCustody(base = 0x2000): CarCustody & { made: ReturnType<typeof k1Signer>[] } {
+  const made: ReturnType<typeof k1Signer>[] = [];
   return {
     made,
     createKey: async () => {
-      const key = k1Signer((0x2000 + made.length + 1).toString(16).padStart(64, "0"));
+      const key = k1Signer((base + made.length + 1).toString(16).padStart(64, "0"));
       made.push(key);
       return key;
     },

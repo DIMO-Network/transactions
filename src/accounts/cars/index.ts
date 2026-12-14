@@ -32,5 +32,6 @@ export {
   resumeCarDelete,
 } from "./delete.js";
 export { blockingCars, type CarsGateContext } from "./gate.js";
+export { type CarMove, moveCar, type MoveCarOptions } from "./move.js";
 export { openRepository } from "./repository.js";
 export { carAccess, DELEGATION, listShares, revokeShare, shareCar, type ShareCarArgs } from "./sharing.js";

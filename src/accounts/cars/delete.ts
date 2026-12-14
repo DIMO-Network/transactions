@@ -186,7 +186,8 @@ function deleted(pending: PendingCarDeletion): CarDeletion {
     mode: pending.mode,
     cid: computeCid(pending.signedTombstone),
     deletedAt: new Date(pending.signedTombstone.effectiveAt!),
-    priorErasErased: [...pending.priorErasErased],
+    // Absent in a pending deletion an older SDK saved, before the field existed.
+    priorErasErased: [...(pending.priorErasErased ?? [])],
     priorErasRetained: pending.priorErasRetained === null ? null : [...pending.priorErasRetained],
   };
 }

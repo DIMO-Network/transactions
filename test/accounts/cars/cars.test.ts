@@ -9,6 +9,8 @@ import type { CarCustody } from "../../../src/accounts/signers/turnkey-custody.j
 import {
   controlCase,
   k1Signer,
+  vector,
+  VECTOR_CAR_MOVE_SALT,
   VECTOR_CAR_REVOKE_SINCE_SALT,
   VECTOR_CAR_SALT,
   VECTOR_CAR_TRANSFER_SALT,
@@ -19,6 +21,10 @@ const ERA0 = { controller: PERSON, era: 0, salt: VECTOR_CAR_SALT };
 const BUYER_ERA1 = { controller: BUYER, era: 1, salt: VECTOR_CAR_TRANSFER_SALT };
 const ERA1_AFTER_REVOKE = { controller: PERSON, era: 1, salt: VECTOR_CAR_REVOKE_SINCE_SALT };
 const DELETED_AT = new Date("2026-12-08T12:00:00Z");
+/** The account car-move moved the car to, and its openings: of era 0 (car-move), of era 1 (car-transfer-move). */
+const MOVED_TO = vector("genesis-wallet-k1-signing-alias").did;
+const MOVED_ERA0 = { controller: MOVED_TO, era: 0, salt: VECTOR_CAR_MOVE_SALT };
+const MOVED_ERA1 = { controller: MOVED_TO, era: 1, salt: VECTOR_CAR_MOVE_SALT };
 
 describe("listCars: each car's state, from /control and the person's opening", () => {
   it.each([
@@ -87,6 +93,55 @@ describe("listCars: each car's state, from /control and the person's opening", (
       ERA1_AFTER_REVOKE,
       { state: "deleted-hard", deletedAt: DELETED_AT },
     ],
+    [
+      "a car they moved to their other account",
+      ["car-genesis-k1-custody", "car-move"],
+      PERSON,
+      ERA0,
+      { state: "moved" },
+    ],
+    [
+      "their other account: the car moved to it",
+      ["car-genesis-k1-custody", "car-move"],
+      MOVED_TO,
+      MOVED_ERA0,
+      { state: "active" },
+    ],
+    [
+      "a car they moved, which the other account then hard-deleted: still moved",
+      ["car-genesis-k1-custody", "car-move", "car-move-tombstone-hard"],
+      PERSON,
+      ERA0,
+      { state: "moved" },
+    ],
+    [
+      "the buyer moved the car on: their old opening of era 1 is moved",
+      ["car-genesis-k1-custody", "car-transfer", "car-transfer-move"],
+      BUYER,
+      BUYER_ERA1,
+      { state: "moved" },
+    ],
+    [
+      "the buyer moved the car on: the seller's era 0 is still sold",
+      ["car-genesis-k1-custody", "car-transfer", "car-transfer-move"],
+      PERSON,
+      ERA0,
+      { state: "sold" },
+    ],
+    [
+      "the buyer's other account, after the move",
+      ["car-genesis-k1-custody", "car-transfer", "car-transfer-move"],
+      MOVED_TO,
+      MOVED_ERA1,
+      { state: "active" },
+    ],
+    [
+      "a buyer's opening written before the sale lands: incoming, never sold",
+      ["car-genesis-k1-custody"],
+      BUYER,
+      BUYER_ERA1,
+      { state: "incoming" },
+    ],
   ] as const)("%s", async (_name, ops, person, opening, want) => {
     const { ctx } = await vectorCarCtx({ ops: [...ops], person, openings: [opening] });
     expect(await listCars(ctx)).toEqual([{ did: VECTOR_CAR, finished: true, ...want }]);
@@ -120,6 +175,15 @@ describe("listCars: each car's state, from /control and the person's opening", (
   it("genesis-revokesince-hard: the new era's opening is deleted-hard; the old one alone does not open the final era", () => {
     expect(carState(served("genesis-revokesince-hard"), ERA1_AFTER_REVOKE).state).toBe("deleted-hard");
     expect(carState(served("genesis-revokesince-hard"), ERA0).state).toBe("sold");
+  });
+  it("genesis-move-hard: the old account's opening of the era is moved, the new account's deleted-hard", () => {
+    expect(carState(served("genesis-move-hard"), ERA0)).toEqual({ finished: true, state: "moved" });
+    expect(carState(served("genesis-move-hard"), MOVED_ERA0).state).toBe("deleted-hard");
+  });
+  it("an opening for a later era than the final one is incoming; for an earlier one, sold", () => {
+    const genesisOnly = served("genesis-soft");
+    expect(carState({ ...genesisOnly, deactivated: false }, BUYER_ERA1)).toEqual({ finished: true, state: "incoming" });
+    expect(carState(served("genesis-transfer-hard"), ERA0).state).toBe("sold");
   });
   it("genesis-soft: deleted-soft; no control state at all: unfinished", () => {
     expect(carState(served("genesis-soft"), ERA0)).toEqual({

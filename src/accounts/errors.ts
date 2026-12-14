@@ -442,6 +442,7 @@ export type UsageErrorCode =
   | "car_unknown"
   | "client_is_grantee"
   | "self_share"
+  | "self_move"
   | "token_invalid"
   | "jkt_invalid"
   | "device_key_invalid"

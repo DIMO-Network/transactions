@@ -87,6 +87,51 @@ describe("custodyAcceptanceText: v2, which binds the kind and the commitment", (
   });
 });
 
+/**
+ * dimocli's TestCustodyAcceptanceV2_Text (did-directory cmd/dimocli/custody_test.go) pins
+ * custodyAcceptanceV2, which is fmt.Sprintf("%s\nCar: %s\nTo: %s\nEra: %d\nKind: %s\nCommitment: %s",
+ * "DIMO custody acceptance v2", car, to, era, kind, commitment), for era 7 kind move and era 8 kind
+ * transfer. Go's test uses placeholders the SDK refuses (did:dimo:car1, did:dimo:buyer, c1:abc), so
+ * these are the same two cases with a real car, controller and commitment, the expected strings
+ * written out as Go's are.
+ */
+describe("custodyAcceptanceText is dimocli's custodyAcceptanceV2, byte for byte", () => {
+  it("era 7, kind move; era 8, kind transfer (TestCustodyAcceptanceV2_Text with valid fields)", () => {
+    expect(CAR).toBe("did:dimo:kywzyh2cydvybgcx3pevq3hm");
+    expect(TO).toBe("did:dimo:5kvbrkhs3bts635gsdf7epzl");
+    expect(COMMITMENT).toBe("sha256:bisxin1rCmVbgZdQwu4_3EQhlpgwy4z1UNft5xpoECE");
+    expect(custodyAcceptanceText({ car: CAR, to: TO, era: 7, kind: "move", commitment: COMMITMENT })).toBe(
+      "DIMO custody acceptance v2\nCar: did:dimo:kywzyh2cydvybgcx3pevq3hm\nTo: did:dimo:5kvbrkhs3bts635gsdf7epzl\nEra: 7\nKind: move\nCommitment: sha256:bisxin1rCmVbgZdQwu4_3EQhlpgwy4z1UNft5xpoECE"
+    );
+    expect(custodyAcceptanceText({ car: CAR, to: TO, era: 8, kind: "transfer", commitment: COMMITMENT })).toBe(
+      "DIMO custody acceptance v2\nCar: did:dimo:kywzyh2cydvybgcx3pevq3hm\nTo: did:dimo:5kvbrkhs3bts635gsdf7epzl\nEra: 8\nKind: transfer\nCommitment: sha256:bisxin1rCmVbgZdQwu4_3EQhlpgwy4z1UNft5xpoECE"
+    );
+  });
+
+  it("matches Go's format string for any fields (Sprintf with %s and %d)", () => {
+    const sprintf = (format: string, ...args: (string | number)[]) => {
+      let i = 0;
+      return format.replace(/%[sd]/g, () => String(args[i++]));
+    };
+    const GO_FORMAT = "%s\nCar: %s\nTo: %s\nEra: %d\nKind: %s\nCommitment: %s";
+    for (const f of [move, transfer, { ...move, era: 7 }, { ...transfer, era: 8 }]) {
+      expect(custodyAcceptanceText(f)).toBe(
+        sprintf(GO_FORMAT, "DIMO custody acceptance v2", f.car, f.to, f.era, f.kind, f.commitment)
+      );
+    }
+  });
+
+  it("refuses Go's own placeholders: neither did:dimo:car1 nor c1:abc is well-formed", () => {
+    for (const f of [
+      { ...move, car: "did:dimo:car1" },
+      { ...move, to: "did:dimo:buyer" },
+      { ...move, commitment: "c1:abc" },
+    ]) {
+      expect(() => custodyAcceptanceText(f)).toThrow(PolicyError);
+    }
+  });
+});
+
 describe("signCustodyAcceptance and verifyCustodyAcceptance", () => {
   it("signs like v1: base64url r||s over SHA-256 of the UTF-8 text, by the new custody key", async () => {
     const proof = await signCustodyAcceptance(custody, move);

@@ -301,6 +301,16 @@ describe("a deletion is resumable and never signs twice", () => {
     expect(signers[0]!.sign).toHaveBeenCalledTimes(1);
   });
 
+  it("a pending deletion saved before priorErasErased existed still resumes: the list reads as empty", async () => {
+    const { ctx, directory, pending } = await failedOnce();
+    const { priorErasErased: _gone, ...old } = pending;
+    const res = await resumeCarDelete(ctx, old as PendingCarDeletion);
+    expect(res).toMatchObject({ cid: vector("car-tombstone-hard").cid, priorErasErased: [] });
+    expect(directory.logs.get(VECTOR_CAR)!.at(-1)).toEqual(signedVector("car-tombstone-hard"));
+    // Already applied: the same answer, read from the head.
+    await expect(resumeCarDelete(ctx, old as PendingCarDeletion)).resolves.toMatchObject({ priorErasErased: [] });
+  });
+
   it("resuming a deletion the directory already applied returns done, with no submit", async () => {
     const { ctx, directory, pending } = await failedOnce();
     await resumeCarDelete(ctx, pending);

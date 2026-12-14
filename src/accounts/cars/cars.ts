@@ -23,11 +23,18 @@ export const VEHICLE_CONTROL = "network.dimo.org.vehicleControl";
  * - `active`: the person's opening opens the current era, and the car is not deleted;
  * - `deleted-soft` / `deleted-hard`: the person's opening opens the final era, which their
  *   tombstone closed (hard when it carries the hard marker);
- * - `sold`: the person's opening does not open the final era (they sold the car; or the
- *   opening is not this car's current one), whatever happened to the car since;
+ * - `moved`: the person's opening is for the final era but no longer opens it: they moved the car
+ *   to another account of theirs (moveCar), which now holds the era, whatever happened to it since;
+ * - `incoming`: the person's opening is for an era after the final one: a sale to them whose
+ *   transfer has not landed (yet);
+ * - `sold`: the person's opening is for an earlier era than the final one (they sold the car), or
+ *   is not theirs, whatever happened to the car since;
  * - `unfinished`: the directory does not know the DID (addCar's submit failed: finishCar).
+ *
+ * The state is read from the eras alone, so a `moved` opening is any of the person's for the final
+ * era that does not open it: also the opening a moveCar writes before its move lands.
  */
-export type CarState = "active" | "deleted-soft" | "deleted-hard" | "sold" | "unfinished";
+export type CarState = "active" | "deleted-soft" | "deleted-hard" | "moved" | "incoming" | "sold" | "unfinished";
 
 /**
  * A car. `finished` is whether the directory knows the DID. `deletedAt` is when a deleted car's
@@ -47,8 +54,10 @@ export function openingOf(person: string, record: unknown): ControlOpening | nul
 export function carState(control: ControlState | null, opening: ControlOpening | null): Omit<CarEntry, "did"> {
   if (control === null) return { finished: false, state: "unfinished" };
   const final = control.eras.at(-1);
-  if (!final || opening === null || !verifyControlOpening(final.controlCommitment, opening)) {
-    return { finished: true, state: "sold" };
+  if (!final || opening === null) return { finished: true, state: "sold" };
+  if (!verifyControlOpening(final.controlCommitment, opening)) {
+    if (opening.era === final.number) return { finished: true, state: "moved" };
+    return { finished: true, state: opening.era > final.number ? "incoming" : "sold" };
   }
   if (!control.deactivated) return { finished: true, state: "active" };
   // Keyed off hardDeleted alone: hardDeletedFrom is absent when the final era is the genesis era.
