@@ -143,7 +143,8 @@ async function exists(ctx: CarsContext, did: string): Promise<boolean> {
  * The person's cars, from their `vehicleControl` records, each with its state (CarState) from
  * the directory's control state and the person's opening. Reads `/control` once per car, and the
  * car's audit log only for an opening carState reads as `moved`: it is `incoming` when no
- * operation ever committed to it (a move to the person that has not landed), not `moved`.
+ * operation ever committed to it (a move to the person that has not landed), not `moved`. When
+ * that log cannot be read (a network error, a 5xx), the car lists as `moved`, carState's answer.
  */
 export async function listCars(ctx: Pick<CarsContext, "person" | "directory" | "orgHost">): Promise<CarEntry[]> {
   const records = await ctx.orgHost.listRecords(ctx.person, VEHICLE_CONTROL);
@@ -153,7 +154,13 @@ export async function listCars(ctx: Pick<CarsContext, "person" | "directory" | "
       const state = carState(await ctx.directory.control(r.rkey), opening);
       if (state.state === "moved" && opening !== null) {
         const commitment = controlCommitment(opening);
-        const log = await ctx.directory.auditLog(r.rkey);
+        let log;
+        try {
+          log = await ctx.directory.auditLog(r.rkey);
+        } catch {
+          // One car's log the directory will not serve does not fail the list: carState's answer stands.
+          return { did: r.rkey, ...state };
+        }
         if (!log.some((e) => e.operation.controlCommitment === commitment)) {
           return { did: r.rkey, finished: true, state: "incoming" as const };
         }

@@ -192,6 +192,25 @@ export function makeCtx(
   return { ctx, directory, orgHost, custody, events };
 }
 
+/** One person's account on `directory`: its own repository and its own custody keys (`keyBase` keeps them apart). */
+export function account(
+  person: string,
+  directory: ReturnType<typeof fakeDirectory>,
+  events: Events,
+  keyBase: number,
+  custody?: CarCustody
+) {
+  const keys = fakeCustody(keyBase);
+  const made = makeCtx({
+    directory,
+    events,
+    orgHost: fakeOrgHost(events, { registered: true }),
+    custody: custody ?? keys,
+  });
+  made.ctx.person = person;
+  return { ...made, keys };
+}
+
 /** The vectors' car DID (car-genesis-k1-custody), and the buyer of car-transfer (genesis-wallet-r1-signing). */
 export const VECTOR_CAR = vector("car-genesis-k1-custody").did;
 export const BUYER = vector("genesis-wallet-r1-signing").did;

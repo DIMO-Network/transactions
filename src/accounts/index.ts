@@ -90,6 +90,7 @@ export {
 export { authedFetch } from "./auth/fetch.js";
 export { type Scope, type Session, signIn, type SignInOptions } from "./auth/signin.js";
 export {
+  acceptTransfer,
   addCar,
   blockingCars,
   carAccess,
@@ -99,13 +100,19 @@ export {
   type CarDeletion,
   type CarEntry,
   type CarMove,
+  type CarSale,
   type CarsContext,
   type CarsGateContext,
   type CarState,
+  claimCar,
   custodyChangeAt,
+  decodeTransferAcceptance,
+  decodeTransferStart,
   DELEGATION,
   deleteCar,
   type DeleteCarArgs,
+  encodeTransferAcceptance,
+  encodeTransferStart,
   finishCar,
   listCars,
   listShares,
@@ -116,8 +123,14 @@ export {
   previewCarDelete,
   resumeCarDelete,
   revokeShare,
+  SALE_SUMMARY_PURPOSE,
+  sellCar,
+  type SellCarOptions,
   shareCar,
   type ShareCarArgs,
+  startTransfer,
+  type TransferAcceptance,
+  type TransferStart,
   VEHICLE_CONTROL,
 } from "./cars/index.js";
 export { normalizeUrl, type SdkConfig } from "./config.js";

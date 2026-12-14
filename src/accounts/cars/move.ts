@@ -16,6 +16,7 @@ import {
 } from "../core/index.js";
 import type { AuditEntry } from "../directory/client.js";
 import { DeactivatedError, InvalidDidError, UsageError } from "../errors.js";
+import type { Signer } from "../signers/types.js";
 import { custodyChangeAt, erasOf, type LogEra } from "./car-log.js";
 import { openingOf, readOpening, VEHICLE_CONTROL } from "./cars.js";
 import type { CarsContext } from "./index.js";
@@ -38,30 +39,80 @@ export type MoveCarOptions = {
   clockOffsetMs?: number;
 };
 
-const clock = (ctx: CarsContext): Date => (ctx.now ?? (() => new Date()))();
+export const clock = (ctx: CarsContext): Date => (ctx.now ?? (() => new Date()))();
 
 /** The person's opening of `car`, or null when their repository holds none of theirs. */
-async function openingIn(ctx: CarsContext, car: string): Promise<ControlOpening | null> {
+export async function openingIn(ctx: CarsContext, car: string): Promise<ControlOpening | null> {
   const rec = await ctx.orgHost.getRecord(ctx.person, VEHICLE_CONTROL, car);
   return rec ? openingOf(ctx.person, rec.record) : null;
 }
 
 /**
- * The new account's opening to move under: the one it already holds for the current era when no
- * operation of the log ever committed to it (an earlier moveCar wrote it, and its move did not
- * land: if that move lands late, it still opens with this one), else a fresh one. An opening the
- * log once used (the account held the era before) is never committed to again.
+ * The opening the account taking a car writes for era `era`: the one it already holds for that era
+ * when no operation of the log ever committed to it (an earlier moveCar or acceptTransfer wrote it,
+ * and its move or sale did not land: if that lands late, it still opens with this one), else a
+ * fresh one. An opening the log once used (the account held the era before) is never committed to
+ * again.
  */
-function openingToUse(to: CarsContext, held: ControlOpening | null, era: LogEra, log: AuditEntry[]): ControlOpening {
-  if (held?.era === era.number) {
+export function openingToUse(
+  to: CarsContext,
+  held: ControlOpening | null,
+  era: number,
+  log: AuditEntry[]
+): ControlOpening {
+  if (held?.era === era) {
     const commitment = controlCommitment(held);
     if (!log.some((e) => e.operation.controlCommitment === commitment)) return held;
   }
-  return { controller: to.person, era: era.number, salt: newControlSalt() };
+  return { controller: to.person, era, salt: newControlSalt() };
 }
 
-/** Submits the signed move; a lost answer counts once the verified head is this move. */
-async function submitMove(ctx: CarsContext, car: string, signed: Operation): Promise<void> {
+/**
+ * Checks the person controls the car now, from its verified log: DeactivatedError for a deleted
+ * car, UsageError `car_not_controlled` when `opening` does not open the current era (sold, or
+ * moved already), PolicyError `custody_key_missing` when no custody key of the person is the
+ * head's rotation key. Returns the head, the current era and that key.
+ */
+export async function controlledHead(
+  ctx: CarsContext,
+  car: string,
+  opening: ControlOpening,
+  log: AuditEntry[]
+): Promise<{ head: AuditEntry; current: LogEra; key: Signer }> {
+  const head = log.at(-1)!;
+  const current = erasOf(log).at(-1);
+  if (head.operation.type === "plc_tombstone") throw new DeactivatedError(car);
+  if (
+    current === undefined ||
+    head.operation.controlCommitment !== current.commitment ||
+    !verifyControlOpening(current.commitment, opening)
+  ) {
+    throw new UsageError("car_not_controlled", `${ctx.person}'s opening does not open ${car}'s current era`);
+  }
+  const key = (await ctx.custody.keys()).find((k) => head.operation.rotationKeys.includes(k.didKey));
+  if (!key) {
+    throw new PolicyError("custody_key_missing", `no custody key of ${ctx.person} is a rotation key of ${car}`);
+  }
+  return { head, current, key };
+}
+
+/**
+ * The new custody key's acceptance proof of `f`, checked before it leaves: PolicyError
+ * `custody_acceptance_invalid` when the key's signature does not verify as its acceptance.
+ */
+export async function acceptCustody(custody: Signer, f: CustodyAcceptanceFields): Promise<string> {
+  const proof = await signCustodyAcceptance(custody, f);
+  if (!(await verifyCustodyAcceptance(f, custody.didKey, proof))) {
+    throw new PolicyError(
+      "custody_acceptance_invalid",
+      `the new custody key ${custody.didKey} did not accept the ${f.kind} of ${f.car} to ${f.to}`
+    );
+  }
+  return proof;
+}
+
+/** Submits a signed dimo_move or dimo_transfer; a lost answer counts once the verified head is this operation. */
+export async function submitCustodyChange(ctx: CarsContext, car: string, signed: Operation): Promise<void> {
   try {
     await ctx.directory.submit(car, signed);
   } catch (err) {
@@ -79,7 +130,7 @@ async function submitMove(ctx: CarsContext, car: string, signed: Operation): Pro
 /** The terms a re-issued grant copies, and what makes two grants the same. */
 type GrantTerms = Pick<CarGrant, "to" | "vehicle" | "abilities" | "purpose" | "clients" | "validTo">;
 
-const sameSet = (a: readonly string[], b: readonly string[]): boolean => {
+export const sameSet = (a: readonly string[], b: readonly string[]): boolean => {
   const x = new Set(a);
   const y = new Set(b);
   return x.size === y.size && [...x].every((v) => y.has(v));
@@ -179,46 +230,28 @@ export async function moveCar(
 
   const fromOpening = await readOpening(from, car);
   const log = await from.directory.auditLog(car);
-  const head = log.at(-1)!;
-  const current = erasOf(log).at(-1);
+  const final = erasOf(log).at(-1);
   const toOpening = await openingIn(to, car);
   if (
-    current !== undefined &&
+    final !== undefined &&
     toOpening !== null &&
-    toOpening.era === current.number &&
-    fromOpening.era === current.number &&
-    verifyControlOpening(current.commitment, toOpening)
+    toOpening.era === final.number &&
+    fromOpening.era === final.number &&
+    verifyControlOpening(final.commitment, toOpening)
   ) {
     // The move landed (an earlier call stopped after its submit): finish the shares.
-    return { car, era: current.number, ...(await carryShares(from, to, car)) };
+    return { car, era: final.number, ...(await carryShares(from, to, car)) };
   }
 
-  if (head.operation.type === "plc_tombstone") throw new DeactivatedError(car);
-  if (
-    current === undefined ||
-    head.operation.controlCommitment !== current.commitment ||
-    !verifyControlOpening(current.commitment, fromOpening)
-  ) {
-    throw new UsageError("car_not_controlled", `${from.person}'s opening does not open ${car}'s current era`);
-  }
-  const key = (await from.custody.keys()).find((k) => head.operation.rotationKeys.includes(k.didKey));
-  if (!key) {
-    throw new PolicyError("custody_key_missing", `no custody key of ${from.person} is a rotation key of ${car}`);
-  }
+  const { head, current, key } = await controlledHead(from, car, fromOpening, log);
 
   const custody = await to.custody.createKey();
-  const opening = openingToUse(to, toOpening, current, log);
+  const opening = openingToUse(to, toOpening, current.number, log);
   if (opening !== toOpening) await to.orgHost.putRecord(to.person, VEHICLE_CONTROL, car, opening);
   const commitment = controlCommitment(opening);
 
   const accepted: CustodyAcceptanceFields = { car, to: to.person, era: current.number, kind: "move", commitment };
-  const proof = await signCustodyAcceptance(custody, accepted);
-  if (!(await verifyCustodyAcceptance(accepted, custody.didKey, proof))) {
-    throw new PolicyError(
-      "custody_acceptance_invalid",
-      `the new custody key ${custody.didKey} did not accept the move of ${car} to ${to.person}`
-    );
-  }
+  await acceptCustody(custody, accepted);
   const now = new Date(clock(from).getTime() + (opts.clockOffsetMs ?? 0));
   const unsigned = buildCarMove({
     did: car,
@@ -228,6 +261,6 @@ export async function moveCar(
     controlCommitment: commitment,
     effectiveAt: custodyChangeAt(now, current.start),
   });
-  await submitMove(from, car, { ...unsigned, sig: await key.sign(encodeSigningPayload(unsigned)) });
+  await submitCustodyChange(from, car, { ...unsigned, sig: await key.sign(encodeSigningPayload(unsigned)) });
   return { car, era: current.number, ...(await carryShares(from, to, car)) };
 }

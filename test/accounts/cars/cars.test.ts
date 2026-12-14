@@ -4,7 +4,7 @@ import { carState } from "../../../src/accounts/cars/cars.js";
 import { addCar, finishCar, listCars, VEHICLE_CONTROL } from "../../../src/accounts/cars/index.js";
 import { buildCarGenesis, controlCommitment, deriveDid } from "../../../src/accounts/core/index.js";
 import type { ControlState } from "../../../src/accounts/directory/client.js";
-import { DirectoryRejectedError } from "../../../src/accounts/errors.js";
+import { DirectoryRejectedError, DirectoryUnavailableError } from "../../../src/accounts/errors.js";
 import type { CarCustody } from "../../../src/accounts/signers/turnkey-custody.js";
 import {
   controlCase,
@@ -176,6 +176,15 @@ describe("listCars: each car's state, from /control and the person's opening", (
     const moved = await vectorCarCtx({ ops: ["car-genesis-k1-custody", "car-move"], openings: [ERA0] });
     expect((await listCars(moved.ctx))[0]!.state).toBe("moved");
     expect(moved.directory.auditLog).toHaveBeenCalledTimes(1);
+  });
+
+  it("a moved car whose audit log the directory will not serve (5xx) still lists, as moved", async () => {
+    const moved = await vectorCarCtx({ ops: ["car-genesis-k1-custody", "car-move"], openings: [ERA0] });
+    const live = await vectorCarCtx({ ops: ["car-genesis-k1-custody"], openings: [ERA0] });
+    moved.directory.auditLog.mockRejectedValue(new DirectoryUnavailableError("directory answered 503", 503));
+    expect(await listCars(moved.ctx)).toEqual([{ did: VECTOR_CAR, finished: true, state: "moved" }]);
+    expect(moved.directory.auditLog).toHaveBeenCalledTimes(1);
+    expect(await listCars(live.ctx)).toEqual([{ did: VECTOR_CAR, finished: true, state: "active" }]);
   });
 
   it("an opening whose DID the directory does not know is unfinished", async () => {

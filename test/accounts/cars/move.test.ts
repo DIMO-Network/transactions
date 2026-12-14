@@ -27,13 +27,12 @@ import {
 import type { CarCustody } from "../../../src/accounts/signers/turnkey-custody.js";
 import { k1Signer, vector, VECTOR_CAR_SALT } from "../helpers.js";
 import {
+  account,
   type Events,
   fakeCustody,
   fakeDirectory,
-  fakeOrgHost,
   freshPersonLog,
   GRANTEE,
-  makeCtx,
   NOW,
   PERSON,
   VECTOR_CAR,
@@ -46,21 +45,6 @@ const THIRD = "did:dimo:dddddddddddddddddddddddd";
 const SECOND_GRANTEE = "did:dimo:ffffffffffffffffffffffff";
 const APP = "did:dimo:eeeeeeeeeeeeeeeeeeeeeeee";
 const DELEGATION_EVENTS = (events: Events) => events.filter((e) => e.endsWith("network.dimo.delegation"));
-
-type Directory = ReturnType<typeof fakeDirectory>;
-
-/** One of the owner's accounts on `directory`: its own repository and its own custody keys. */
-function account(person: string, directory: Directory, events: Events, keyBase: number, custody?: CarCustody) {
-  const keys = fakeCustody(keyBase);
-  const made = makeCtx({
-    directory,
-    events,
-    orgHost: fakeOrgHost(events, { registered: true }),
-    custody: custody ?? keys,
-  });
-  made.ctx.person = person;
-  return { ...made, keys };
-}
 
 /** Account A (PERSON) with a car it added, and account B (OTHER), on one directory. */
 async function twoAccounts() {

@@ -35,3 +35,18 @@ export { blockingCars, type CarsGateContext } from "./gate.js";
 export { type CarMove, moveCar, type MoveCarOptions } from "./move.js";
 export { openRepository } from "./repository.js";
 export { carAccess, DELEGATION, listShares, revokeShare, shareCar, type ShareCarArgs } from "./sharing.js";
+export {
+  acceptTransfer,
+  type CarSale,
+  claimCar,
+  decodeTransferAcceptance,
+  decodeTransferStart,
+  encodeTransferAcceptance,
+  encodeTransferStart,
+  SALE_SUMMARY_PURPOSE,
+  sellCar,
+  type SellCarOptions,
+  startTransfer,
+  type TransferAcceptance,
+  type TransferStart,
+} from "./transfer.js";
