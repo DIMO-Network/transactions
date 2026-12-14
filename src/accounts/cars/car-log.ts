@@ -3,38 +3,96 @@ import {
   type ControlOpening,
   DELETE_SERVICE_ID,
   DELETE_SERVICE_TYPE,
+  PRIOR_ERA_SERVICE_ID,
+  PRIOR_ERA_SERVICE_TYPE,
+  type PriorEraMode,
+  rfc3339Seconds,
   type UnsignedOperation,
   verifyControlOpening,
 } from "../core/index.js";
 import type { AuditEntry } from "../directory/client.js";
 import type { CarState } from "./cars.js";
 
-/** One control era as the verified log makes it (did-directory's ResolveControlState). */
-export type LogEra = { number: number; commitment: string; start: string | null };
+/**
+ * What opened a control era: the genesis, the controller's own dimo_revoke_since, or a
+ * dimo_transfer, protected or erasable by its prior-era marker (priorEraMode). A dimo_move opens
+ * no era, so the era it re-commits keeps its opener.
+ */
+export type EraOpener = "genesis" | "revoke_since" | "protected_transfer" | "erasable_transfer";
 
 /**
- * The eras of a verified car log: the genesis commitment opens era 0, and each dimo_transfer or
- * dimo_revoke_since starts the next at its effectiveAt with its own commitment. A plc_operation
- * on a car keeps the commitment (the directory refuses any other).
+ * One control era as the verified log makes it (did-directory's ResolveControlState). `commitment`
+ * is the era's latest: a dimo_move replaces it.
+ */
+export type LogEra = { number: number; commitment: string; start: string | null; openedBy: EraOpener };
+
+const parses = (t: string | undefined): t is string => t !== undefined && Number.isFinite(Date.parse(t));
+
+/**
+ * The eras of a verified car log, as did-directory resolves them: the genesis commitment opens era
+ * 0; each dimo_transfer or dimo_revoke_since starts the next at its effectiveAt with its own
+ * commitment; a dimo_move replaces the current era's commitment and nothing else (its effectiveAt
+ * is not read). A plc_operation on a car keeps the commitment (the directory refuses any other),
+ * and nothing after the tombstone counts.
  */
 export function erasOf(log: readonly AuditEntry[]): LogEra[] {
   const eras: LogEra[] = [];
+  let deactivated = false;
   for (const { operation: op } of log) {
-    if (op.prev === null) {
-      if (op.type === "plc_operation" && op.controlCommitment !== undefined) {
-        eras.push({ number: 0, commitment: op.controlCommitment, start: null });
+    const cur = deactivated ? undefined : eras.at(-1);
+    switch (op.type) {
+      case "plc_operation":
+        if (op.prev === null && op.controlCommitment !== undefined) {
+          eras.push({ number: 0, commitment: op.controlCommitment, start: null, openedBy: "genesis" });
+        }
+        break;
+      case "dimo_transfer":
+      case "dimo_revoke_since": {
+        const revoke = op.type === "dimo_revoke_since";
+        if (!cur || op.controlCommitment === undefined || !parses(op.effectiveAt)) break;
+        if (revoke && !parses(op.revokeSince)) break;
+        const openedBy: EraOpener = revoke
+          ? "revoke_since"
+          : priorEraMode(op) === "erasable"
+            ? "erasable_transfer"
+            : "protected_transfer";
+        eras.push({ number: cur.number + 1, commitment: op.controlCommitment, start: op.effectiveAt, openedBy });
+        break;
       }
-    } else if (
-      (op.type === "dimo_transfer" || op.type === "dimo_revoke_since") &&
-      eras.length > 0 &&
-      op.controlCommitment !== undefined &&
-      op.effectiveAt !== undefined &&
-      Number.isFinite(Date.parse(op.effectiveAt))
-    ) {
-      eras.push({ number: eras.length, commitment: op.controlCommitment, start: op.effectiveAt });
+      case "dimo_move":
+        if (cur && op.controlCommitment !== undefined) cur.commitment = op.controlCommitment;
+        break;
+      case "plc_tombstone":
+        deactivated = true;
+        break;
     }
   }
   return eras;
+}
+
+/**
+ * The seller's choice a dimo_transfer records, read as the directory resolves it: erasable only
+ * for the prior-era marker as the transfer's only service, its id, type and endpoint "erasable"
+ * byte for byte; a transfer without it, with the protected marker or with a marker in any other
+ * shape, and every other operation, is protected.
+ */
+export function priorEraMode(op: UnsignedOperation): PriorEraMode {
+  if (op.type !== "dimo_transfer" || Object.keys(op.services).length !== 1) return "protected";
+  const marker = Object.hasOwn(op.services, PRIOR_ERA_SERVICE_ID) ? op.services[PRIOR_ERA_SERVICE_ID] : undefined;
+  return marker?.type === PRIOR_ERA_SERVICE_TYPE && marker.endpoint === "erasable" ? "erasable" : "protected";
+}
+
+/**
+ * The earliest era (its number: eras are numbered from 0) that a hard delete closing the final
+ * era covers, as did-directory walks it: back from the final era while the era was opened by the
+ * controller's own revoke_since or by an erasable transfer, stopping at the genesis era or at one a
+ * protected transfer opened. The deleted history starts at that era's start (State.HardDeletedFrom),
+ * or covers everything when it is era 0. 0 for no eras.
+ */
+export function hardDeleteReach(eras: readonly LogEra[]): number {
+  let k = eras.length - 1;
+  while (k > 0 && (eras[k]!.openedBy === "revoke_since" || eras[k]!.openedBy === "erasable_transfer")) k--;
+  return Math.max(k, 0);
 }
 
 /**
@@ -53,6 +111,17 @@ export function ceilSecond(time: string): number {
   const whole = Math.floor(Date.parse(time) / 1000) * 1000;
   const fraction = /T\d{2}:\d{2}:\d{2}\.(\d+)/.exec(time)?.[1];
   return fraction !== undefined && /[1-9]/.test(fraction) ? whole + 1000 : whole;
+}
+
+/**
+ * A dimo_move's or dimo_transfer's effectiveAt, RFC 3339 to the second: `now` (a clock corrected to
+ * the servers'), the fraction dropped, but never before one second past the current era's start
+ * rounded up to a whole second, since the directory refuses one that is not strictly after it (an
+ * era a sale started a moment ahead of the clock). `eraStart` is null for the genesis era.
+ */
+export function custodyChangeAt(now: Date, eraStart: string | null): string {
+  const t = Math.floor(now.getTime() / 1000) * 1000;
+  return rfc3339Seconds(new Date(eraStart === null ? t : Math.max(t, ceilSecond(eraStart) + 1000)));
 }
 
 /**

@@ -82,9 +82,17 @@ describe("ODRL codec against the Go fixture", () => {
       expect(out).toEqual(rest);
     });
   }
-  it("READ_ABILITIES matches the all-read-abilities case", () => {
+  it("READ_ABILITIES is the all-read-abilities case's data abilities, then summary:read", () => {
     const all = fixture.cases.find((c) => c.name === "all-read-abilities");
-    expect([...READ_ABILITIES]).toEqual(all?.record.abilities);
+    expect([...READ_ABILITIES]).toEqual([...(all?.record.abilities ?? []), "summary:read"]);
+  });
+});
+
+describe("summary:read, the buyer's ability after a sale", () => {
+  it("encodes as Go's odrl.Action does (dimo:summary.read) and decodes back", () => {
+    const o = clone(encodeCarGrant({ ...base, abilities: ["summary:read"] }, URI));
+    expect(perm(o).action).toEqual(["dimo:summary.read"]);
+    expect(decodeCarGrant(o).abilities).toEqual(["summary:read"]);
   });
 });
 

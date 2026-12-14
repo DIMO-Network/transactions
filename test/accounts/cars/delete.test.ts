@@ -9,9 +9,12 @@ import {
 } from "../../../src/accounts/cars/index.js";
 import {
   buildCarTombstone,
+  buildCarTransfer,
   computeCid,
+  controlCommitment,
   encodeSigningPayload,
   type Operation,
+  type PriorEraMode,
 } from "../../../src/accounts/core/index.js";
 import {
   AccountSdkError,
@@ -26,6 +29,7 @@ import {
   k1Signer,
   signedVector,
   vector,
+  VECTOR_CAR_MOVE_SALT,
   VECTOR_CAR_REVOKE_SINCE_SALT,
   VECTOR_CAR_SALT,
   VECTOR_CAR_TRANSFER_SALT,
@@ -35,6 +39,28 @@ import { BUYER, PERSON, VECTOR_CAR, vectorCarCtx } from "./fakes.js";
 const ERA0 = { controller: PERSON, era: 0, salt: VECTOR_CAR_SALT };
 const BUYER_ERA1 = { controller: BUYER, era: 1, salt: VECTOR_CAR_TRANSFER_SALT };
 const ERA1_AFTER_REVOKE = { controller: PERSON, era: 1, salt: VECTOR_CAR_REVOKE_SINCE_SALT };
+/** The account car-move moved the car to (genesis-wallet-k1-signing-alias), and its opening of era 0. */
+const MOVED_TO = vector("genesis-wallet-k1-signing-alias").did;
+const MOVED_ERA0 = { controller: MOVED_TO, era: 0, salt: VECTOR_CAR_MOVE_SALT };
+/** The person buys the car back from BUYER at era 2. */
+const BACK_ERA2 = { controller: PERSON, era: 2, salt: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE" };
+
+/**
+ * BUYER (custody 0x77..77) sells the car back to PERSON after car-transfer (an unmarked, protected
+ * sale), handing custody to 0xab..ab, with the given choice about the eras before.
+ */
+async function buyBack(priorEra: PriorEraMode): Promise<Operation> {
+  const unsigned = buildCarTransfer({
+    did: VECTOR_CAR,
+    head: signedVector("car-transfer"),
+    prev: vector("car-transfer").cid,
+    rotationKeys: [k1Signer("ab".repeat(32)).didKey],
+    controlCommitment: controlCommitment(BACK_ERA2),
+    effectiveAt: "2026-10-01T00:00:00Z",
+    priorEra,
+  });
+  return { ...unsigned, sig: await k1Signer("77".repeat(32)).sign(encodeSigningPayload(unsigned)) };
+}
 
 const submitted = (d: { submit: { mock: { calls: unknown[][] } } }): Operation[] =>
   d.submit.mock.calls.map((c) => c[1] as Operation);
@@ -50,6 +76,7 @@ describe("deleteCar: the vectors, byte for byte (payload, cid and Go's own signa
       cid: vector("car-tombstone-hard").cid,
       deletedAt: new Date("2026-12-08T12:00:00Z"),
       priorErasRetained: [],
+      priorErasErased: [],
     });
     // A car with no earlier era never reads the commit log.
     expect(orgHost.listCommits).not.toHaveBeenCalled();
@@ -62,6 +89,7 @@ describe("deleteCar: the vectors, byte for byte (payload, cid and Go's own signa
     expect(submitted(directory)).toEqual([signedVector("car-tombstone-soft")]);
     expect(res.cid).toBe(vector("car-tombstone-soft").cid);
     expect(res.priorErasRetained).toEqual([]);
+    expect(res.priorErasErased).toEqual([]);
   });
 
   it("effectiveAt is the device clock corrected by clockOffsetMs (the servers' clock)", async () => {
@@ -87,34 +115,92 @@ describe("deleteCar: the vectors, byte for byte (payload, cid and Go's own signa
     expect(signers[1]!.sign).toHaveBeenCalledTimes(1);
     expect(orgHost.listCommits).toHaveBeenCalledTimes(1);
     expect(res.priorErasRetained).toEqual([]);
+    // The seller did not consent (an unmarked sale is protected): era 0 stays out of the delete.
+    expect(res.priorErasErased).toEqual([]);
   });
 
-  it("hard after the owner's revoke_since: car-revoke-since-tombstone-hard, and era 0 (theirs, opened by an earlier version of their record) is retained", async () => {
-    const { ctx, directory } = await vectorCarCtx({
+  it("the buyer's hard delete after an erasable sale: car-transfer-erasable-tombstone-hard also erases the seller's era 0", async () => {
+    const { ctx, directory, orgHost } = await vectorCarCtx({
+      ops: ["car-genesis-k1-custody", "car-transfer-erasable"],
+      person: BUYER,
+      openings: [BUYER_ERA1],
+      custody: ["77"],
+    });
+    const res = await deleteCar(ctx, { car: VECTOR_CAR, mode: "hard" });
+    expect(submitted(directory)).toEqual([signedVector("car-transfer-erasable-tombstone-hard")]);
+    expect(res.priorErasErased).toEqual([0]);
+    expect(res.priorErasRetained).toEqual([]);
+    // Every earlier era is erased: no era can be retained, so the commit log is never read.
+    expect(orgHost.listCommits).not.toHaveBeenCalled();
+  });
+
+  it("hard after the owner's revoke_since: car-revoke-since-tombstone-hard erases era 0 too (the same controller held it)", async () => {
+    const { ctx, directory, orgHost } = await vectorCarCtx({
       ops: ["car-genesis-k1-custody", "car-revoke-since"],
       openings: [ERA0, ERA1_AFTER_REVOKE],
       custody: ["66", "88"],
     });
     const res = await deleteCar(ctx, { car: VECTOR_CAR, mode: "hard" });
     expect(submitted(directory)).toEqual([signedVector("car-revoke-since-tombstone-hard")]);
-    expect(res.priorErasRetained).toEqual([0]);
+    expect(res.priorErasErased).toEqual([0]);
+    expect(res.priorErasRetained).toEqual([]);
+    expect(orgHost.listCommits).not.toHaveBeenCalled();
   });
 
-  it("priorErasRetained lists only the eras the person's own openings open", async () => {
-    // The record never held era 0's opening: nothing to report.
+  it("hard after a move: car-move-tombstone-hard, signed by the custody key the move handed over; one era, nothing before it", async () => {
+    const { ctx, directory } = await vectorCarCtx({
+      ops: ["car-genesis-k1-custody", "car-move"],
+      person: MOVED_TO,
+      openings: [MOVED_ERA0],
+      custody: ["aa"],
+    });
+    const res = await deleteCar(ctx, { car: VECTOR_CAR, mode: "hard" });
+    expect(submitted(directory)).toEqual([signedVector("car-move-tombstone-hard")]);
+    expect(res).toMatchObject({ priorErasErased: [], priorErasRetained: [] });
+  });
+
+  it("priorErasRetained: the person's own eras the walk does not reach (sold, then bought back)", async () => {
+    // A protected buy-back stops the walk at era 2: eras 0 (theirs) and 1 (BUYER's) keep their history.
+    const kept = await vectorCarCtx({
+      ops: ["car-genesis-k1-custody", "car-transfer"],
+      extra: [await buyBack("protected")],
+      openings: [ERA0, BACK_ERA2],
+      custody: ["ab"],
+    });
+    expect(await deleteCar(kept.ctx, { car: VECTOR_CAR, mode: "hard" })).toMatchObject({
+      priorErasRetained: [0],
+      priorErasErased: [],
+    });
+    // An erasable buy-back reaches BUYER's era 1 and stops at the protected sale that opened it.
+    const erased = await vectorCarCtx({
+      ops: ["car-genesis-k1-custody", "car-transfer"],
+      extra: [await buyBack("erasable")],
+      openings: [ERA0, BACK_ERA2],
+      custody: ["ab"],
+    });
+    expect(await deleteCar(erased.ctx, { car: VECTOR_CAR, mode: "hard" })).toMatchObject({
+      priorErasRetained: [0],
+      priorErasErased: [1],
+    });
+    // The record never held era 0's opening: nothing retained to report.
     const fresh = await vectorCarCtx({
-      ops: ["car-genesis-k1-custody", "car-revoke-since"],
-      openings: [ERA1_AFTER_REVOKE],
-      custody: ["88"],
+      ops: ["car-genesis-k1-custody", "car-transfer"],
+      extra: [await buyBack("protected")],
+      openings: [BACK_ERA2],
+      custody: ["ab"],
     });
     expect((await deleteCar(fresh.ctx, { car: VECTOR_CAR, mode: "hard" })).priorErasRetained).toEqual([]);
     // Soft refuses no era: nothing is read, nothing reported.
     const soft = await vectorCarCtx({
-      ops: ["car-genesis-k1-custody", "car-revoke-since"],
-      openings: [ERA0, ERA1_AFTER_REVOKE],
-      custody: ["88"],
+      ops: ["car-genesis-k1-custody", "car-transfer"],
+      extra: [await buyBack("erasable")],
+      openings: [ERA0, BACK_ERA2],
+      custody: ["ab"],
     });
-    expect((await deleteCar(soft.ctx, { car: VECTOR_CAR, mode: "soft" })).priorErasRetained).toEqual([]);
+    expect(await deleteCar(soft.ctx, { car: VECTOR_CAR, mode: "soft" })).toMatchObject({
+      priorErasRetained: [],
+      priorErasErased: [],
+    });
     expect(soft.orgHost.listCommits).not.toHaveBeenCalled();
   });
 
@@ -270,7 +356,7 @@ describe("a deletion is resumable and never signs twice", () => {
 });
 
 describe("previewCarDelete: what a delete would do, read-only", () => {
-  it("hard after the owner's revoke_since: active, era 0 retained; nothing signed or submitted", async () => {
+  it("hard after the owner's revoke_since: active, era 0 erased too; nothing signed or submitted", async () => {
     const { ctx, directory, signers } = await vectorCarCtx({
       ops: ["car-genesis-k1-custody", "car-revoke-since"],
       openings: [ERA0, ERA1_AFTER_REVOKE],
@@ -278,9 +364,25 @@ describe("previewCarDelete: what a delete would do, read-only", () => {
     });
     expect(await previewCarDelete(ctx, { car: VECTOR_CAR, mode: "hard" })).toEqual({
       state: "active",
-      priorErasRetained: [0],
+      priorErasRetained: [],
+      priorErasErased: [0],
     });
     expect(signers[0]!.sign).not.toHaveBeenCalled();
+    expect(directory.submit).not.toHaveBeenCalled();
+  });
+
+  it("hard after a buy-back: the eras the delete would erase and the person's own eras it would not", async () => {
+    const { ctx, directory } = await vectorCarCtx({
+      ops: ["car-genesis-k1-custody", "car-transfer"],
+      extra: [await buyBack("erasable")],
+      openings: [ERA0, BACK_ERA2],
+      custody: ["ab"],
+    });
+    expect(await previewCarDelete(ctx, { car: VECTOR_CAR, mode: "hard" })).toEqual({
+      state: "active",
+      priorErasRetained: [0],
+      priorErasErased: [1],
+    });
     expect(directory.submit).not.toHaveBeenCalled();
   });
 
@@ -293,6 +395,7 @@ describe("previewCarDelete: what a delete would do, read-only", () => {
     expect(await previewCarDelete(ctx, { car: VECTOR_CAR, mode: "soft" })).toEqual({
       state: "active",
       priorErasRetained: [],
+      priorErasErased: [],
     });
     expect(orgHost.listCommits).not.toHaveBeenCalled();
   });
@@ -302,6 +405,7 @@ describe("previewCarDelete: what a delete would do, read-only", () => {
     expect(await previewCarDelete(sold.ctx, { car: VECTOR_CAR, mode: "hard" })).toEqual({
       state: "sold",
       priorErasRetained: [],
+      priorErasErased: [],
     });
     const gone = await vectorCarCtx({ ops: ["car-genesis-k1-custody", "car-tombstone-hard"], openings: [ERA0] });
     expect((await previewCarDelete(gone.ctx, { car: VECTOR_CAR, mode: "hard" })).state).toBe("deleted-hard");
@@ -317,19 +421,22 @@ describe("previewCarDelete: what a delete would do, read-only", () => {
     expect(await previewCarDelete(unknown.ctx, { car: "did:dimo:dddddddddddddddddddddddd", mode: "soft" })).toEqual({
       state: "unfinished",
       priorErasRetained: [],
+      priorErasErased: [],
     });
   });
 
   it("a commit log the host will not serve makes priorErasRetained unknown (null), never an error", async () => {
     const { ctx, orgHost } = await vectorCarCtx({
-      ops: ["car-genesis-k1-custody", "car-revoke-since"],
-      openings: [ERA0, ERA1_AFTER_REVOKE],
-      custody: ["88"],
+      ops: ["car-genesis-k1-custody", "car-transfer"],
+      person: BUYER,
+      openings: [BUYER_ERA1],
+      custody: ["77"],
     });
     orgHost.listCommits.mockRejectedValueOnce(new Error("org host down"));
     expect(await previewCarDelete(ctx, { car: VECTOR_CAR, mode: "hard" })).toEqual({
       state: "active",
       priorErasRetained: null,
+      priorErasErased: [],
     });
   });
 });
@@ -337,14 +444,15 @@ describe("previewCarDelete: what a delete would do, read-only", () => {
 describe("deleteCar: hardening", () => {
   it("a commit log the host will not serve does not block a hard delete: priorErasRetained is null", async () => {
     const { ctx, directory, orgHost } = await vectorCarCtx({
-      ops: ["car-genesis-k1-custody", "car-revoke-since"],
-      openings: [ERA0, ERA1_AFTER_REVOKE],
-      custody: ["88"],
+      ops: ["car-genesis-k1-custody", "car-transfer"],
+      person: BUYER,
+      openings: [BUYER_ERA1],
+      custody: ["77"],
     });
     orgHost.listCommits.mockRejectedValueOnce(new Error("org host down"));
     const res = await deleteCar(ctx, { car: VECTOR_CAR, mode: "hard" });
     expect(res.priorErasRetained).toBeNull();
-    expect(submitted(directory)).toEqual([signedVector("car-revoke-since-tombstone-hard")]);
+    expect(submitted(directory)).toEqual([signedVector("car-transfer-tombstone-hard")]);
   });
 
   it("an era start with a sub-millisecond fraction rounds effectiveAt up to the next whole second", async () => {

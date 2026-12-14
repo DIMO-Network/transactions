@@ -20,7 +20,7 @@ import {
   InvalidDidError,
   UsageError,
 } from "../errors.js";
-import { ceilSecond, erasOf, type LogEra, logState, tombstoneMode } from "./car-log.js";
+import { ceilSecond, erasOf, hardDeleteReach, type LogEra, logState, tombstoneMode } from "./car-log.js";
 import { type CarState, openingOf, readOpening, VEHICLE_CONTROL } from "./cars.js";
 import type { CarsContext } from "./index.js";
 
@@ -49,6 +49,8 @@ export interface PendingCarDeletion {
   signedTombstone: Operation;
   /** As CarDeletion.priorErasRetained. */
   priorErasRetained: number[] | null;
+  /** As CarDeletion.priorErasErased. */
+  priorErasErased: number[];
 }
 
 /** A car deletion the directory applied. */
@@ -60,12 +62,20 @@ export interface CarDeletion {
   /** The tombstone's effectiveAt: the final era ends here. */
   deletedAt: Date;
   /**
-   * Hard only (empty for soft): the earlier eras of this car that the person also controlled, by
-   * number, found by their own openings in the versions of their `vehicleControl` record (before
-   * a revoke_since, or before they sold the car and bought it back). A hard delete covers only
-   * the final era, so these eras keep their history, as after a sale, for the grants that keep
-   * history. Tell the person. null when it is unknown: the org host would not serve the commit
-   * log (a hard delete goes ahead regardless).
+   * Hard only (empty for soft): the earlier eras the hard delete also erases and refuses, by
+   * number, from the car's verified log. A hard delete walks back from the final era across the
+   * person's own revoke_since and across a sale whose seller consented (an erasable transfer), and
+   * stops at an era a protected sale or the genesis opened (hardDeleteReach). These eras may be
+   * a previous owner's: tell the person.
+   */
+  priorErasErased: number[];
+  /**
+   * Hard only (empty for soft): the earlier eras of this car that the person also controlled but
+   * the walk does not reach, by number, found by their own openings in the versions of their
+   * `vehicleControl` record (before they sold the car and bought it back under a protected sale).
+   * These eras keep their history, as after a sale, for the grants that keep history. Tell the
+   * person. null when it is unknown: the org host would not serve the commit log (a hard delete
+   * goes ahead regardless).
    */
   priorErasRetained: number[] | null;
 }
@@ -79,6 +89,8 @@ export interface CarDeletePreview {
   state: CarState;
   /** As CarDeletion.priorErasRetained, for an `active` car; empty otherwise. */
   priorErasRetained: number[] | null;
+  /** As CarDeletion.priorErasErased, for an `active` car; empty otherwise. */
+  priorErasErased: number[];
 }
 
 export type CarDeleteIncompleteCode = "car_delete_incomplete" | "car_delete_stale" | "car_delete_clock_skew";
@@ -125,17 +137,22 @@ export class CarDeleteIncompleteError extends AccountSdkError {
   }
 }
 
+/** The earlier eras (before the final one) a hard delete of the final era also erases. */
+const erasedPriorEras = (eras: readonly LogEra[]): number[] =>
+  eras.slice(hardDeleteReach(eras), -1).map((e) => e.number);
+
 /**
- * The person's earlier eras of `car`: those before the final one that an opening of theirs, in
- * any version of their `vehicleControl` record, opens. Reads the repository's commit log only
- * when the car has earlier eras; null when the host will not serve it.
+ * The person's earlier eras of `car` that a hard delete keeps: those before the eras it reaches
+ * (hardDeleteReach) that an opening of theirs, in any version of their `vehicleControl` record,
+ * opens. Reads the repository's commit log only when there are such eras; null when the host will
+ * not serve it.
  */
 async function ownPriorEras(
   ctx: Pick<CarsContext, "person" | "orgHost">,
   car: string,
   eras: LogEra[]
 ): Promise<number[] | null> {
-  const prior = eras.slice(0, -1);
+  const prior = eras.slice(0, hardDeleteReach(eras));
   if (prior.length === 0) return [];
   let commits;
   try {
@@ -169,6 +186,7 @@ function deleted(pending: PendingCarDeletion): CarDeletion {
     mode: pending.mode,
     cid: computeCid(pending.signedTombstone),
     deletedAt: new Date(pending.signedTombstone.effectiveAt!),
+    priorErasErased: [...pending.priorErasErased],
     priorErasRetained: pending.priorErasRetained === null ? null : [...pending.priorErasRetained],
   };
 }
@@ -220,7 +238,8 @@ async function inspect(ctx: Pick<CarsContext, "person" | "orgHost" | "directory"
 
 /**
  * What deleteCar(ctx, { car, mode }) would do, read-only, so the person sees it before they
- * confirm: the car's state (only `active` can be deleted) and, for hard, priorErasRetained (the
+ * confirm: the car's state (only `active` can be deleted) and, for hard, priorErasErased (the
+ * earlier eras it would also erase, perhaps a previous owner's) and priorErasRetained (the
  * person's own earlier eras that keep their history; null when unknown). Throws as deleteCar does
  * for an invalid DID or mode and a car with no opening; a DID the directory does not know is
  * `unfinished`.
@@ -233,11 +252,12 @@ export async function previewCarDelete(
   try {
     seen = await inspect(ctx, args.car, args.mode);
   } catch (err) {
-    if (err instanceof DidNotFoundError) return { state: "unfinished", priorErasRetained: [] };
+    if (err instanceof DidNotFoundError) return { state: "unfinished", priorErasRetained: [], priorErasErased: [] };
     throw err;
   }
-  const retained = seen.state === "active" && args.mode === "hard" ? await ownPriorEras(ctx, args.car, seen.eras) : [];
-  return { state: seen.state, priorErasRetained: retained };
+  const hard = seen.state === "active" && args.mode === "hard";
+  const retained = hard ? await ownPriorEras(ctx, args.car, seen.eras) : [];
+  return { state: seen.state, priorErasRetained: retained, priorErasErased: hard ? erasedPriorEras(seen.eras) : [] };
 }
 
 /**
@@ -248,18 +268,21 @@ export async function previewCarDelete(
  * 3. confirms the opening opens the current era's commitment (UsageError `car_not_controlled`
  *    otherwise: the car was sold, or the opening is not its current one);
  * 4. picks the custody key that is the head's rotation key (PolicyError `custody_key_missing`);
- * 5. for hard, finds the person's own earlier eras (CarDeletion.priorErasRetained; null when the
- *    org host will not serve its commit log, which does not stop the delete).
+ * 5. for hard, finds the earlier eras it also erases (CarDeletion.priorErasErased, from the log)
+ *    and the person's own earlier eras it does not reach (CarDeletion.priorErasRetained; null
+ *    when the org host will not serve its commit log, which does not stop the delete).
  * Then it signs the tombstone (buildCarTombstone: the marker with `mode`, and effectiveAt from
  * the device clock plus `clockOffsetMs`, never before the current era's start) and submits it.
  * previewCarDelete reads the same, without signing, for the person to confirm.
  *
- * Nothing is revoked: the marker makes the org host refuse the car's final era (hard) or close
- * it (soft) for every grant at once. A failure after signing is CarDeleteIncompleteError with
- * the pending deletion: resumeCarDelete finishes it without signing again.
+ * Nothing is revoked: the marker makes the org host refuse the eras the hard delete reaches, or
+ * close the final era (soft), for every grant at once. A failure after signing is
+ * CarDeleteIncompleteError with the pending deletion: resumeCarDelete finishes it without signing
+ * again.
  *
  * Hard needs the directory, the org hosts and dq that read the marker: an older one reads hard
- * as soft.
+ * as soft. Erasing the earlier eras (priorErasErased) needs ones that walk back as well: an older
+ * one covers only the final era.
  */
 export async function deleteCar(ctx: CarsContext, args: DeleteCarArgs): Promise<CarDeletion> {
   const { car, mode } = args;
@@ -277,6 +300,7 @@ export async function deleteCar(ctx: CarsContext, args: DeleteCarArgs): Promise<
   const key = (await ctx.custody.keys()).find((k) => head.operation.rotationKeys.includes(k.didKey));
   if (!key) throw new PolicyError("custody_key_missing", `no custody key is a rotation key of ${car}`);
   const priorErasRetained = mode === "hard" ? await ownPriorEras(ctx, car, eras) : [];
+  const priorErasErased = mode === "hard" ? erasedPriorEras(eras) : [];
 
   const now = new Date((ctx.now ?? (() => new Date()))().getTime() + (args.clockOffsetMs ?? 0));
   const unsigned = buildCarTombstone(head.cid, effectiveAt(now, current.start), mode);
@@ -286,6 +310,7 @@ export async function deleteCar(ctx: CarsContext, args: DeleteCarArgs): Promise<
     prevCid: head.cid,
     signedTombstone: { ...unsigned, sig: await key.sign(encodeSigningPayload(unsigned)) },
     priorErasRetained,
+    priorErasErased,
   };
   return submit(ctx.directory, pending);
 }

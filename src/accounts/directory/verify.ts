@@ -22,7 +22,7 @@ const OP_FIELDS = new Set([
   "sig",
 ]);
 
-const OP_TYPES = new Set(["plc_operation", "plc_tombstone", "dimo_transfer", "dimo_revoke_since"]);
+const OP_TYPES = new Set(["plc_operation", "plc_tombstone", "dimo_transfer", "dimo_revoke_since", "dimo_move"]);
 
 /** The fields Go omits when unset (`*string` with omitempty): a string when present, never null. */
 const OPTIONAL_STRINGS = ["controlCommitment", "effectiveAt", "revokeSince"] as const;
@@ -84,11 +84,11 @@ function shapeOf(did: string, i: number, raw: unknown): AuditEntry {
  * and its signature verifies under one of the previous state's rotation keys (any of
  * them, as Go's VerifyOperationSignature); nothing follows a tombstone; and every cid is
  * computeCid(operation). A car's log verifies the same way: its controlCommitment and
- * effectiveAt are hashed and signed like every field, and a dimo_transfer or
- * dimo_revoke_since is signed by the previous state's rotation keys (the seller's custody
- * key). The car rules themselves (eras, the delete marker, the 5-minute window) are the
- * directory's, checked when it accepted each operation. An empty log is not verified: it
- * throws too. Throws DirectoryIntegrityError on the first failure.
+ * effectiveAt are hashed and signed like every field, and a dimo_transfer, dimo_revoke_since
+ * or dimo_move is signed by the previous state's rotation keys (the seller's, or the moving
+ * account's, custody key). The car rules themselves (eras, the delete and prior-era markers,
+ * the 5-minute window) are the directory's, checked when it accepted each operation. An empty
+ * log is not verified: it throws too. Throws DirectoryIntegrityError on the first failure.
  */
 export function verifyAuditLog(did: string, raw: unknown[]): AuditEntry[] {
   if (raw.length === 0) throw new DirectoryIntegrityError(did, "audit log is empty");

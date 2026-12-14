@@ -40,7 +40,9 @@ export type Head = { cid: string; op: Operation };
 /**
  * One control era of a car, as did-directory's pkg/control.Era. Times are RFC 3339 as the
  * directory writes them: `start` is null for the genesis era (open at the front), `end` null
- * for the current era. `revocations` are revoke_since compromise windows, when there are any.
+ * for the current era. `controlCommitment` is the era's latest (a dimo_move replaces it, handing
+ * the whole era to another controller of record). `revocations` are revoke_since compromise
+ * windows, when there are any.
  */
 export type ControlEra = {
   number: number;
@@ -55,9 +57,13 @@ export type ControlEra = {
  * An uncontrolled DID (a person, an org, an app) has no eras. `deactivated`: the log ends in a
  * tombstone, which closed the final era at its `end`. `hardDeleted`: that tombstone carries the
  * hard delete marker, which refuses everything inside the final era (its controller included)
- * and leaves the eras before it as after a sale. `hardDeletedFrom` is the final era's start;
- * absent with `hardDeleted` it means from genesis, so treat it as minus infinity: never compare a
- * time against `new Date(undefined)`.
+ * and inside each earlier era it walks back to: across a dimo_revoke_since (the same controller)
+ * and across a dimo_transfer whose seller consented (the erasable prior-era marker), stopping at
+ * an era a protected transfer or the genesis opened. The eras before that stay as after a sale.
+ * `hardDeletedFrom` is where the deleted history starts, the start of the era the walk stopped
+ * at; absent with `hardDeleted` it means from genesis (the whole history), so treat it as minus
+ * infinity: never compare a time against `new Date(undefined)`. A dimo_move adds no era: it
+ * replaces the current era's `controlCommitment`.
  */
 export type ControlState = {
   did: string;

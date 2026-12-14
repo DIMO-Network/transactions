@@ -48,6 +48,12 @@ export const controlCase = (name: string): ControlStateCase => controlCases.find
 export const VECTOR_CAR_SALT = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 export const VECTOR_CAR_TRANSFER_SALT = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8";
 export const VECTOR_CAR_REVOKE_SINCE_SALT = "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8";
+/** The resales' (to genesis-wallet-k1-signing-alias: era 2, or 3 after the buyer's revoke_since). */
+export const VECTOR_CAR_RESALE_SALT = "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn8";
+/** The buyer's revoke_since (car-transfer-revoke-since, car-transfer-erasable-revoke-since: era 2). */
+export const VECTOR_CAR_BUYER_REVOKE_SINCE_SALT = "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8";
+/** The moves' (to genesis-wallet-k1-signing-alias: era 0 in car-move, era 1 after a sale). */
+export const VECTOR_CAR_MOVE_SALT = "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8";
 
 type WireEra = {
   number: number;
@@ -60,10 +66,13 @@ type WireEra = {
 /**
  * The control state did-directory's ResolveControlState makes from a log, in /control's JSON
  * (false and absent fields omitted). Test-only: the fakes serve it, and it is checked against the
- * control-state vectors.
+ * control-state vectors. A move re-commits the current era; a hard delete walks back across the
+ * eras a revoke_since or an erasable transfer opened, to hardDeletedFrom (absent: the genesis).
  */
 export function resolveControl(did: string, ops: readonly Operation[]): Record<string, unknown> {
   const eras: WireEra[] = [];
+  /** What opened each era: the walk crosses back over "joins". */
+  const opened: ("joins" | "stops")[] = [];
   let deactivated = false;
   let hardDeleted = false;
   let hardDeletedFrom: string | undefined;
@@ -71,12 +80,18 @@ export function resolveControl(did: string, ops: readonly Operation[]): Record<s
   for (const op of ops) {
     const cur = current();
     if (op.type === "plc_operation") {
-      if (op.prev === null && op.controlCommitment !== undefined)
+      if (op.prev === null && op.controlCommitment !== undefined) {
         eras.push({ number: 0, start: null, end: null, controlCommitment: op.controlCommitment });
+        opened.push("stops");
+      }
     } else if (op.type === "dimo_transfer") {
       if (!cur || op.effectiveAt === undefined || op.controlCommitment === undefined) continue;
       cur.end = op.effectiveAt;
       eras.push({ number: cur.number + 1, start: op.effectiveAt, end: null, controlCommitment: op.controlCommitment });
+      const m = op.services.dimo_prior_era;
+      const erasable =
+        Object.keys(op.services).length === 1 && m?.type === "DimoPriorEraMode" && m.endpoint === "erasable";
+      opened.push(erasable ? "joins" : "stops");
     } else if (op.type === "dimo_revoke_since") {
       if (!cur || !op.revokeSince || !op.effectiveAt || op.controlCommitment === undefined) continue;
       cur.revocations = [...(cur.revocations ?? []), { from: op.revokeSince, to: op.effectiveAt }];
@@ -88,13 +103,19 @@ export function resolveControl(did: string, ops: readonly Operation[]): Record<s
         controlCommitment: op.controlCommitment,
         revocations: cur.revocations.map((r) => ({ ...r })),
       });
+      opened.push("joins");
+    } else if (op.type === "dimo_move") {
+      if (cur && op.controlCommitment !== undefined) cur.controlCommitment = op.controlCommitment;
     } else {
       if (cur) {
         if (cur.end === null && op.effectiveAt !== undefined) cur.end = op.effectiveAt;
         const m = op.services.dimo_delete;
         if (Object.keys(op.services).length === 1 && m?.type === "DimoDeleteMode" && m.endpoint === "hard") {
           hardDeleted = true;
-          if (cur.start !== null) hardDeletedFrom = cur.start;
+          let k = eras.length - 1;
+          while (k > 0 && opened[k] === "joins") k--;
+          const start = eras[k]!.start;
+          if (start !== null) hardDeletedFrom = start;
         }
       }
       deactivated = true;

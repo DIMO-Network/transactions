@@ -468,11 +468,13 @@ describe("car logs (controlCommitment, effectiveAt, revokeSince and the car op t
     }
   );
 
-  it("head of a live car is its verified genesis, then its transfer, then its revoke_since", async () => {
+  it("head of a live car is its verified genesis, then its transfer, revoke_since or move", async () => {
     for (const [ops, want] of [
       [["car-genesis-k1-custody"], "car-genesis-k1-custody"],
       [["car-genesis-k1-custody", "car-transfer"], "car-transfer"],
       [["car-genesis-k1-custody", "car-revoke-since"], "car-revoke-since"],
+      [["car-genesis-k1-custody", "car-move"], "car-move"],
+      [["car-genesis-k1-custody", "car-transfer-erasable"], "car-transfer-erasable"],
     ] as const) {
       const dir = new FakeDirectory(BASE);
       const did = vector("car-genesis-k1-custody").did;
@@ -513,6 +515,17 @@ describe("car logs (controlCommitment, effectiveAt, revokeSince and the car op t
       "genesis-revokesince-hard",
       (e) => void (e[1]!.operation.revokeSince = "2026-08-01T00:00:00Z"),
     ],
+    [
+      "the seller's choice (erasable to protected)",
+      "genesis-transfer-erasable-hard",
+      (e) => void (e[1]!.operation.services = { dimo_prior_era: { type: "DimoPriorEraMode", endpoint: "protected" } }),
+    ],
+    ["a dropped prior-era marker", "genesis-transfer-erasable-hard", (e) => void (e[1]!.operation.services = {})],
+    [
+      "the move's controlCommitment",
+      "genesis-move-hard",
+      (e) => void (e[1]!.operation.controlCommitment = vector("car-transfer").unsigned.controlCommitment),
+    ],
   ];
 
   it.each(tampers)("refuses %s: the cid is not the operation's", async (_what, name, tamper) => {
@@ -529,6 +542,18 @@ describe("car logs (controlCommitment, effectiveAt, revokeSince and the car op t
     const forged = { ...vector("car-transfer").unsigned, effectiveAt: "2026-05-01T00:00:00Z" };
     const buyer = k1Signer("77".repeat(32)); // the buyer's own key: a rotation key only after the transfer
     const op = { ...forged, sig: await buyer.sign(encodeSigningPayload(forged)) };
+    const entry = (o: Operation) => ({ did, cid: computeCid(o), operation: o, createdAt: "t" });
+    expect(() => verifyAuditLog(did, [entry(signedVector("car-genesis-k1-custody")), entry(op)])).toThrow(
+      /audit entry 1: signature does not verify under the previous state's rotation keys/
+    );
+  });
+
+  it("refuses a move signed by the key it hands custody to, not the head's custody key", async () => {
+    const did = vector("car-genesis-k1-custody").did;
+    const unsigned = vector("car-move").unsigned;
+    const moved = k1Signer("aa".repeat(32)); // car-move's own rotation key: a rotation key only after the move
+    expect(unsigned.rotationKeys).toEqual([moved.didKey]);
+    const op = { ...unsigned, sig: await moved.sign(encodeSigningPayload(unsigned)) };
     const entry = (o: Operation) => ({ did, cid: computeCid(o), operation: o, createdAt: "t" });
     expect(() => verifyAuditLog(did, [entry(signedVector("car-genesis-k1-custody")), entry(op)])).toThrow(
       /audit entry 1: signature does not verify under the previous state's rotation keys/
@@ -563,11 +588,32 @@ describe("DirectoryClient.control", () => {
     expect(got.eras[0]!.start).toBeNull();
   });
 
-  it("genesis-revokesince-hard: hardDeletedFrom is the rotation, and era 0 keeps its revocation window", async () => {
+  it("genesis-revokesince-hard: the hard delete walks back across the owner's revoke_since to the genesis (no hardDeletedFrom), and era 0 keeps its revocation window", async () => {
     const { did, state } = controlCase("genesis-revokesince-hard");
     const got = (await client(json(state)).c.control(did))!;
-    expect(got.hardDeletedFrom).toBe("2026-09-02T00:00:00Z");
+    expect(got.hardDeleted).toBe(true);
+    expect("hardDeletedFrom" in got).toBe(false);
     expect(got.eras[0]!.revocations).toEqual([{ from: "2026-09-01T00:00:00Z", to: "2026-09-02T00:00:00Z" }]);
+  });
+
+  it("the walk crosses an erasable sale and stops at a protected one", async () => {
+    const at = async (name: string) => {
+      const { did, state } = controlCase(name);
+      return (await client(json(state)).c.control(did))!.hardDeletedFrom;
+    };
+    expect(await at("genesis-transfer-hard")).toBe("2026-06-01T00:00:00Z");
+    expect(await at("genesis-transfer-protected-hard")).toBe("2026-06-01T00:00:00Z");
+    expect(await at("genesis-transfer-erasable-hard")).toBeUndefined();
+    expect(await at("genesis-transfer-erasable-resale-protected-hard")).toBe("2026-10-01T00:00:00Z");
+    expect(await at("genesis-transfer-resale-erasable-hard")).toBe("2026-06-01T00:00:00Z");
+    expect(await at("genesis-transfer-erasable-move-hard")).toBeUndefined();
+  });
+
+  it("genesis-move-hard: a move keeps the era (one era, the move's commitment)", async () => {
+    const { did, state } = controlCase("genesis-move-hard");
+    const got = (await client(json(state)).c.control(did))!;
+    expect(got.eras).toHaveLength(1);
+    expect(got.eras[0]!.controlCommitment).toBe(vector("car-move").unsigned.controlCommitment);
   });
 
   it("a live car: one open era, not deactivated", async () => {

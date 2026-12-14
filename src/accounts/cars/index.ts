@@ -18,6 +18,7 @@ export type CarsContext = {
   now?: () => Date;
 };
 
+export { custodyChangeAt } from "./car-log.js";
 export { addCar, type CarEntry, type CarState, finishCar, listCars, VEHICLE_CONTROL } from "./cars.js";
 export {
   type CarDeleteIncompleteCode,

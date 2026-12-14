@@ -8,6 +8,12 @@ import { EncodingError } from "./errors.js";
  * on decode anything this encoder cannot produce, so the SDK never writes a grant it could not read back.
  */
 
+/**
+ * The abilities a person can grant. `summary:read` is what a seller grants the buyer at a sale: a
+ * summary of the car from the seller's eras, never its raw data (no trips, locations or time
+ * series). The org host reads it as a historical ability, like the others; dq serves nothing
+ * under it until its summary endpoint exists.
+ */
 export const READ_ABILITIES = [
   "telemetry:read",
   "location:precise",
@@ -15,6 +21,7 @@ export const READ_ABILITIES = [
   "events:read",
   "documents:read",
   "raw:read",
+  "summary:read",
 ] as const;
 export type ReadAbility = (typeof READ_ABILITIES)[number];
 

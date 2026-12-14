@@ -15,14 +15,29 @@ export {
 export {
   assertCarDeleteMode,
   assertCarDid,
+  assertPriorEraMode,
   buildCarGenesis,
+  buildCarMove,
   buildCarTombstone,
+  buildCarTransfer,
+  type CarCustodyChange,
   type CarDeleteMode,
   DELETE_SERVICE_ID,
   DELETE_SERVICE_TYPE,
+  PRIOR_ERA_SERVICE_ID,
+  PRIOR_ERA_SERVICE_TYPE,
+  type PriorEraMode,
   rfc3339Seconds,
 } from "./car-ops.js";
 export { controlCommitment, type ControlOpening, newControlSalt, verifyControlOpening } from "./control.js";
+export {
+  CUSTODY_ACCEPTANCE_HEADER,
+  type CustodyAcceptanceFields,
+  custodyAcceptanceText,
+  type CustodyKind,
+  signCustodyAcceptance,
+  verifyCustodyAcceptance,
+} from "./custody-acceptance.js";
 export { type DecodedDidKey, decodeDidKey, didKeyFromCompressed, ethAddressFromDidKey } from "./didkey.js";
 export { computeCid, deriveDid, encodeOperationCbor, encodeSigningPayload } from "./encoding.js";
 export {

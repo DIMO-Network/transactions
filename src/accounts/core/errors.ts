@@ -32,7 +32,10 @@ export type PolicyErrorCode =
   | "custody_key_missing"
   | "app_profile_invalid"
   | "methods_required"
-  | "delete_mode_invalid";
+  | "delete_mode_invalid"
+  | "prior_era_invalid"
+  | "prev_invalid"
+  | "custody_acceptance_invalid";
 
 /** An operation would break the person-, org-, car- or app-DID policy (spec §5), or a key failed proof of possession. */
 export class PolicyError extends AccountSdkError {
