@@ -241,6 +241,8 @@ export function makeCtx(
   const directory = over.directory ?? fakeDirectory(events, freshPersonLog());
   const orgHost = over.orgHost ?? fakeOrgHost(events);
   const custody = over.custody ?? fakeCustody();
+  // The SDK's waits return at once; each one's length is recorded.
+  const sleep = vi.fn(async (_ms: number) => {});
   const ctx: CarsContext = {
     person: PERSON,
     wallet: k1Signer(),
@@ -249,8 +251,9 @@ export function makeCtx(
     orgHostUrl: HOST,
     custody,
     now: () => NOW,
+    sleep,
   };
-  return { ctx, directory, orgHost, custody, events };
+  return { ctx, directory, orgHost, custody, events, sleep };
 }
 
 /** One person's account on `directory`: its own repository and its own custody keys (`keyBase` keeps them apart). */

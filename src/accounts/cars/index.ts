@@ -6,7 +6,8 @@ import type { Signer } from "../signers/types.js";
 /**
  * What the cars and sharing flows need. `wallet` signs the person's DID updates (it must be a
  * rotation key of the head); `orgHost` carries the person's sessions; `orgHostUrl` is the host
- * the DID names as `dimo_org_host`; `custody` holds one key per car. `now` is for tests.
+ * the DID names as `dimo_org_host`; `custody` holds one key per car. `now` and `sleep` (how the
+ * SDK waits `ms` before reading again; default setTimeout) are for tests.
  */
 export type CarsContext = {
   person: string;
@@ -16,6 +17,7 @@ export type CarsContext = {
   orgHostUrl: string;
   custody: CarCustody;
   now?: () => Date;
+  sleep?: (ms: number) => Promise<void>;
 };
 
 export { custodyChangeAt } from "./car-log.js";
@@ -32,7 +34,7 @@ export {
   resumeCarDelete,
 } from "./delete.js";
 export { blockingCars, type CarsGateContext } from "./gate.js";
-export { type CarMove, moveCar, type MoveCarOptions } from "./move.js";
+export { type CarMove, CarMoveIncompleteError, type DroppedShare, moveCar, type MoveCarOptions } from "./move.js";
 export { openRepository } from "./repository.js";
 export { carAccess, DELEGATION, listShares, revokeShare, shareCar, type ShareCarArgs } from "./sharing.js";
 export {

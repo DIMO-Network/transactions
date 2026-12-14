@@ -2,12 +2,20 @@ import { utf8ToBytes } from "@noble/hashes/utils.js";
 import { describe, expect, it } from "vitest";
 
 import {
+  acceptTransfer,
   addCar,
+  CarMoveIncompleteError,
+  claimCar,
+  DELEGATION,
+  deleteCar,
   listCars,
   listShares,
   moveCar,
+  SALE_SUMMARY_PURPOSE,
+  sellCar,
   shareCar,
   type ShareCarArgs,
+  startTransfer,
   VEHICLE_CONTROL,
 } from "../../../src/accounts/cars/index.js";
 import {
@@ -15,6 +23,7 @@ import {
   controlCommitment,
   type ControlOpening,
   custodyAcceptanceText,
+  encodeCarGrant,
   type Operation,
 } from "../../../src/accounts/core/index.js";
 import {
@@ -28,6 +37,7 @@ import type { CarCustody } from "../../../src/accounts/signers/turnkey-custody.j
 import { k1Signer, vector, VECTOR_CAR_SALT } from "../helpers.js";
 import {
   account,
+  BUYER,
   type Events,
   fakeCustody,
   fakeDirectory,
@@ -91,7 +101,7 @@ describe("moveCar", () => {
     const { directory, a, b, car } = await twoAccounts();
     const genesis = directory.logs.get(car)![0]!;
 
-    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 0, revoked: 0 });
+    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 0, revoked: 0, dropped: [] });
 
     const log = directory.logs.get(car)!;
     expect(log).toHaveLength(2);
@@ -139,7 +149,7 @@ describe("moveCar", () => {
     });
     events.length = 0;
 
-    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 2, revoked: 2 });
+    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 2, revoked: 2, dropped: [] });
 
     // B holds the same grants, issued by B; the purpose defaults to "login" as shareCar's does.
     const reissued = await listShares(b.ctx);
@@ -171,7 +181,7 @@ describe("moveCar", () => {
     a.ctx.now = () => NOW;
     await shareCar(a.ctx, { vehicle: car, to: OTHER, abilities: ["telemetry:read"] });
 
-    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 0, revoked: 2 });
+    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 0, revoked: 2, dropped: [] });
     expect(await listShares(b.ctx)).toEqual([]);
     expect(await listShares(a.ctx)).toEqual([]);
   });
@@ -182,7 +192,7 @@ describe("moveCar", () => {
     await shareCar(a.ctx, s);
     await shareCar(a.ctx, { ...s, abilities: [...s.abilities] });
 
-    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 2, revoked: 2 });
+    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 2, revoked: 2, dropped: [] });
     expect(await listShares(b.ctx)).toHaveLength(1);
     expect(await listShares(a.ctx)).toEqual([]);
   });
@@ -195,9 +205,9 @@ describe("moveCar", () => {
     await shareCar(a.ctx, { vehicle: car, to: GRANTEE, abilities: ["telemetry:read"] });
     a.orgHost.deleteRecord.mockRejectedValueOnce(new Error("org host down"));
 
-    await expect(moveCar(a.ctx, b.ctx, car)).rejects.toThrow("org host down");
+    await expect(moveCar(a.ctx, b.ctx, car)).rejects.toBeInstanceOf(CarMoveIncompleteError);
     expect(await listShares(b.ctx)).toHaveLength(1);
-    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 2, revoked: 2 });
+    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 2, revoked: 2, dropped: [] });
 
     const held = await listShares(b.ctx);
     expect(held.map((g) => g.validTo)).toEqual([tomorrow, undefined]);
@@ -211,7 +221,7 @@ describe("moveCar", () => {
     await shareCar(a.ctx, { vehicle: car, to: GRANTEE, abilities: ["telemetry:read"], clients: [APP] });
     await shareCar(a.ctx, { vehicle: car, to: GRANTEE, abilities: ["telemetry:read"], clients: [APP2] });
 
-    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 2, revoked: 2 });
+    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 2, revoked: 2, dropped: [] });
     expect((await listShares(b.ctx)).map((g) => g.clients)).toEqual([[APP], [APP2]]);
     expect(await listShares(a.ctx)).toEqual([]);
   });
@@ -225,7 +235,7 @@ describe("moveCar", () => {
       throw new NetworkError("directory", new TypeError("connection reset"));
     });
 
-    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 2, revoked: 2 });
+    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 2, revoked: 2, dropped: [] });
     expect(directory.logs.get(car)!.filter((op) => op.type === "dimo_move")).toHaveLength(1);
     expect(await listShares(b.ctx)).toHaveLength(2);
     expect(await listShares(a.ctx)).toEqual([]);
@@ -256,7 +266,7 @@ describe("moveCar", () => {
     down = false;
     directory.submit.mockClear();
     const signs = a.keys.made[0]!.sign.mock.calls.length;
-    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 2, revoked: 2 });
+    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 2, revoked: 2, dropped: [] });
     // Nothing is signed or submitted again, and B makes no second key.
     expect(directory.submit).not.toHaveBeenCalled();
     expect(a.keys.made[0]!.sign.mock.calls.length).toBe(signs);
@@ -266,24 +276,227 @@ describe("moveCar", () => {
     expect(await listShares(a.ctx)).toEqual([]);
 
     // Once finished, another run finds nothing to do.
-    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 0, revoked: 0 });
+    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 0, revoked: 0, dropped: [] });
     expect(await listShares(b.ctx)).toHaveLength(2);
   });
 
   it("moveCar resumes after stopping between a re-issue and its revoke: no duplicate grant, nothing left unrevoked", async () => {
     const { a, b, car } = await twoAccounts();
     for (const s of shares(car)) await shareCar(a.ctx, s);
-    a.orgHost.deleteRecord.mockRejectedValueOnce(new Error("org host down"));
+    const down = new Error("org host down");
+    a.orgHost.deleteRecord.mockRejectedValueOnce(down);
 
-    await expect(moveCar(a.ctx, b.ctx, car)).rejects.toThrow("org host down");
+    // The move landed, so the failure says so, with what is left: the typed error, never the raw one.
+    const err = await moveCar(a.ctx, b.ctx, car).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(CarMoveIncompleteError);
+    expect(err).toMatchObject({
+      name: "CarMoveIncompleteError",
+      code: "car_move_incomplete",
+      car,
+      from: PERSON,
+      to: OTHER,
+      era: 0,
+      reissued: 1,
+      revoked: 0,
+      remaining: 2,
+      dropped: [],
+      cause: down,
+    });
+    expect((err as Error).message).toMatch(/moved.*org host down/);
     expect(await listShares(b.ctx)).toHaveLength(1);
     expect(await listShares(a.ctx)).toHaveLength(2);
 
     b.orgHost.createRecord.mockClear();
-    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 2, revoked: 2 });
+    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 2, revoked: 2, dropped: [] });
     expect(b.orgHost.createRecord).toHaveBeenCalledTimes(1); // only the grant not yet re-issued
     expect((await listShares(b.ctx)).map((g) => g.to)).toEqual([GRANTEE, SECOND_GRANTEE]);
     expect(await listShares(a.ctx)).toEqual([]);
+  });
+
+  it("a lagging read right after the submit: moveCar waits and re-reads, then carries the grants", async () => {
+    // The review's reproduction: the read after a landed move is served by a lagging replica.
+    const { a, b, car, directory } = await twoAccounts();
+    await shareCar(a.ctx, { vehicle: car, to: GRANTEE, abilities: ["telemetry:read"] });
+    const realSubmit = directory.submit.getMockImplementation()!;
+    const realAudit = directory.auditLog.getMockImplementation()!;
+    let stale: Awaited<ReturnType<typeof realAudit>> | undefined;
+    let lagging = 0;
+    directory.submit.mockImplementationOnce(async (did: string, op: Operation) => {
+      stale = await realAudit(did); // the log before the move
+      const r = await realSubmit(did, op);
+      lagging = 1; // the next read is served by a lagging replica
+      return r;
+    });
+    directory.auditLog.mockImplementation(async (did: string) => {
+      if (lagging > 0 && stale) {
+        lagging--;
+        return stale;
+      }
+      return realAudit(did);
+    });
+
+    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 1, revoked: 1, dropped: [] });
+    expect(a.sleep.mock.calls).toEqual([[250]]);
+    expect(await listShares(a.ctx)).toEqual([]);
+    expect((await listShares(b.ctx)).map((g) => g.to)).toEqual([GRANTEE]);
+  });
+
+  /** Every read after A's submit is served from before the move. */
+  function lagAfterSubmit(directory: Awaited<ReturnType<typeof twoAccounts>>["directory"]) {
+    const realSubmit = directory.submit.getMockImplementation()!;
+    const realAudit = directory.auditLog.getMockImplementation()!;
+    const lag = { stale: undefined as Awaited<ReturnType<typeof realAudit>> | undefined, on: false };
+    directory.submit.mockImplementationOnce(async (did: string, op: Operation) => {
+      lag.stale = await realAudit(did);
+      const r = await realSubmit(did, op);
+      lag.on = true;
+      return r;
+    });
+    directory.auditLog.mockImplementation(async (did: string) => (lag.on && lag.stale ? lag.stale : realAudit(did)));
+    return lag;
+  }
+
+  it("a read that keeps lagging: the wait is bounded (under 10 s), then CarMoveIncompleteError; a re-run finishes", async () => {
+    const { a, b, car, directory } = await twoAccounts();
+    await shareCar(a.ctx, { vehicle: car, to: GRANTEE, abilities: ["telemetry:read"] });
+    const lag = lagAfterSubmit(directory);
+    directory.auditLog.mockClear();
+
+    const err = await moveCar(a.ctx, b.ctx, car).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(CarMoveIncompleteError);
+    expect(err).toMatchObject({ car, from: PERSON, to: OTHER, era: 0, reissued: 0, revoked: 0, remaining: null });
+    expect((err as Error).cause).toBeUndefined();
+    expect((err as Error).message).toMatch(/does not show the move yet/);
+    const waits = a.sleep.mock.calls.map(([ms]) => ms);
+    expect(waits).toEqual([250, 500, 1000, 2000, 4000]);
+    expect(waits.reduce((x, y) => x + y, 0)).toBeLessThanOrEqual(10_000);
+    expect(directory.auditLog).toHaveBeenCalledTimes(1 + waits.length + 1); // moveCar's own read, then one per wait and the first
+    expect(directory.logs.get(car)!.at(-1)!.type).toBe("dimo_move");
+    expect(await listShares(a.ctx)).toHaveLength(1); // nothing revoked
+
+    lag.on = false;
+    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 1, revoked: 1, dropped: [] });
+  });
+
+  it("the wait stops at 10 s on the clock, however slow each read is", async () => {
+    const { a, b, car, directory } = await twoAccounts();
+    lagAfterSubmit(directory);
+    let t = NOW.getTime();
+    a.ctx.now = () => new Date(t);
+    a.sleep.mockImplementation(async (ms: number) => {
+      t += ms + 2000; // each read takes 2 s more
+    });
+
+    await expect(moveCar(a.ctx, b.ctx, car)).rejects.toBeInstanceOf(CarMoveIncompleteError);
+    expect(a.sleep.mock.calls.map(([ms]) => ms)).toEqual([250, 500, 1000, 2000]);
+    expect(t - NOW.getTime()).toBeLessThanOrEqual(12_000);
+  });
+
+  it("a later read that lags inside a re-issue is not a refusal: CarMoveIncompleteError, the old grant kept", async () => {
+    const { a, b, car, directory } = await twoAccounts();
+    await shareCar(a.ctx, { vehicle: car, to: GRANTEE, abilities: ["telemetry:read"] });
+    const before = await directory.auditLog(car);
+    const realAudit = directory.auditLog.getMockImplementation()!;
+    // The car's log is read by moveCar, then by the wait after the submit, then by B's re-issue
+    // (shareCar): that third read lags.
+    let reads = 0;
+    directory.auditLog.mockImplementation(async (did: string) =>
+      did === car && ++reads === 3 ? before : realAudit(did)
+    );
+
+    const err = await moveCar(a.ctx, b.ctx, car).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(CarMoveIncompleteError);
+    expect(err).toMatchObject({ reissued: 0, revoked: 0, remaining: 1, dropped: [] });
+    expect((err as CarMoveIncompleteError).cause).toMatchObject({ code: "car_not_controlled" });
+    expect(await listShares(a.ctx)).toHaveLength(1);
+    expect(await listShares(b.ctx)).toEqual([]);
+
+    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 1, revoked: 1, dropped: [] });
+  });
+
+  it("a grant shareCar refuses for good is revoked without re-issue, reported as dropped, and never blocks the rest", async () => {
+    const { a, b, car } = await twoAccounts();
+    // A grant written elsewhere: its clients include its grantee, which shareCar refuses.
+    const { uri: bad } = await a.orgHost.createRecord(
+      PERSON,
+      DELEGATION,
+      encodeCarGrant({
+        from: PERSON,
+        to: GRANTEE,
+        vehicle: car,
+        abilities: ["telemetry:read"],
+        validFrom: new Date(NOW.getTime() - 60_000),
+        purpose: "login",
+        issuedAt: NOW,
+        clients: [GRANTEE],
+      })
+    );
+    await shareCar(a.ctx, { vehicle: car, to: SECOND_GRANTEE, abilities: ["telemetry:read"] });
+    expect(await listShares(a.ctx)).toHaveLength(2);
+
+    const moved = await moveCar(a.ctx, b.ctx, car);
+    expect(moved).toEqual({
+      car,
+      era: 0,
+      reissued: 1,
+      revoked: 2,
+      dropped: [
+        {
+          uri: bad,
+          to: GRANTEE,
+          abilities: ["telemetry:read"],
+          code: "client_is_grantee",
+          message: expect.stringMatching(/clients/),
+        },
+      ],
+    });
+    expect(await listShares(a.ctx)).toEqual([]);
+    expect((await listShares(b.ctx)).map((g) => g.to)).toEqual([SECOND_GRANTEE]);
+  });
+
+  it("a resume after the new account deleted the car drops every grant (car_deleted) and revokes them all", async () => {
+    const { a, b, car } = await twoAccounts();
+    for (const s of shares(car)) await shareCar(a.ctx, s);
+    a.orgHost.listRecords.mockRejectedValueOnce(new Error("org host down"));
+    await expect(moveCar(a.ctx, b.ctx, car)).rejects.toBeInstanceOf(CarMoveIncompleteError);
+    await deleteCar(b.ctx, { car, mode: "soft" });
+
+    const moved = await moveCar(a.ctx, b.ctx, car);
+    expect(moved).toMatchObject({ car, era: 0, reissued: 0, revoked: 2 });
+    expect(moved.dropped.map((d) => [d.to, d.code])).toEqual([
+      [GRANTEE, "car_deleted"],
+      [SECOND_GRANTEE, "car_deleted"],
+    ]);
+    expect(await listShares(a.ctx)).toEqual([]);
+    expect(await listShares(b.ctx)).toEqual([]);
+  });
+
+  it("sale-summary grants stay where they are: a buy-back, then a move; the past buyer keeps theirs", async () => {
+    // The review's reproduction: A sells to X, X sells it back, A moves it to B.
+    const { a, b, car, directory, events } = await twoAccounts();
+    const x = account(BUYER, directory, events, 0x5000);
+    const first = await sellCar(a.ctx, car, await acceptTransfer(x.ctx, await startTransfer(a.ctx, car)), {
+      erasable: false,
+    });
+    const later = new Date(NOW.getTime() + 3_600_000);
+    for (const p of [a, x, b]) p.ctx.now = () => later;
+    directory.state.now = () => later;
+    await sellCar(x.ctx, car, await acceptTransfer(a.ctx, await startTransfer(x.ctx, car)), { erasable: false });
+    expect(await claimCar(a.ctx, car)).toMatchObject({ state: "active" });
+    await shareCar(a.ctx, { vehicle: car, to: GRANTEE, abilities: ["telemetry:read"] });
+
+    // Only the app's grant is carried; the sale's grant is neither re-issued nor revoked.
+    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 2, reissued: 1, revoked: 1, dropped: [] });
+    const summary = (g: { purpose?: string }) => g.purpose === SALE_SUMMARY_PURPOSE;
+    expect((await listShares(a.ctx)).map((g) => [g.uri, g.to, g.purpose])).toEqual([
+      [first.summaryGrant, BUYER, SALE_SUMMARY_PURPOSE],
+    ]);
+    expect((await listShares(b.ctx)).filter(summary)).toEqual([]);
+
+    // B's next sale sweeps nothing of X's: X still holds its grant from A.
+    await startTransfer(b.ctx, car);
+    expect((await listShares(a.ctx)).map((g) => g.uri)).toEqual([first.summaryGrant]);
+    expect((await listShares(b.ctx)).map((g) => g.to)).toEqual([GRANTEE]);
   });
 
   it("a retry after a submit that never landed keeps B's opening (a late landing of the first still opens with it)", async () => {
@@ -317,7 +530,7 @@ describe("moveCar", () => {
   it("moves a car back: a fresh opening, never a commitment the log already used", async () => {
     const { a, b, car, directory } = await twoAccounts();
     await moveCar(a.ctx, b.ctx, car);
-    expect(await moveCar(b.ctx, a.ctx, car)).toEqual({ car, era: 0, reissued: 0, revoked: 0 });
+    expect(await moveCar(b.ctx, a.ctx, car)).toEqual({ car, era: 0, reissued: 0, revoked: 0, dropped: [] });
     const log = directory.logs.get(car)!;
     expect(log.map((op) => op.type)).toEqual(["plc_operation", "dimo_move", "dimo_move"]);
     expect(new Set(log.map((op) => op.controlCommitment)).size).toBe(3);
