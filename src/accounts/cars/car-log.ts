@@ -127,7 +127,9 @@ export function custodyChangeAt(now: Date, eraStart: string | null): string {
 /**
  * The car's state for the holder of `opening`, from its verified log (not the directory's
  * unverified /control): deleted (by the tombstone's marker) or active when the opening opens the
- * final era, sold when it does not.
+ * final era, sold when it does not. A car the holder moved to another account of theirs reads
+ * sold here too (previewCarDelete's state, claimCar's car_not_controlled, the deleteAccount gate);
+ * listCars tells it apart as `moved`.
  */
 export function logState(log: readonly AuditEntry[], opening: ControlOpening | null): CarState {
   const final = erasOf(log).at(-1);

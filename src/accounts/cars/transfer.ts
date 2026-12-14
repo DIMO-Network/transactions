@@ -578,7 +578,9 @@ export async function sellCar(
  * `not_yet` (the buyer's opening is for an era after the final one): call it again later. Final
  * refusals: UsageError `car_unknown` (no opening), DeactivatedError (the seller deleted the car)
  * or `car_not_controlled` (the buyer's era is another's: the seller sold to someone else, so this
- * sale can never land). For a sale only: a move needs no claim.
+ * sale can never land; also a car the person moved away, which listCars lists `moved`). For a
+ * sale only: a move needs no claim. A car listCars lists `incoming` whose sale can never land
+ * stays listed (no call removes its opening yet): use this call's `car_not_controlled` to label it.
  */
 export async function claimCar(ctx: CarsContext, car: string): Promise<CarEntry> {
   if (!isCar(car)) throw new InvalidDidError(car);

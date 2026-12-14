@@ -87,7 +87,8 @@ export interface CarDeletion {
 export interface CarDeletePreview {
   /**
    * The car's state for the person, from its verified log and their opening. Only `active` can
-   * be deleted; `unfinished` means the directory does not know the DID.
+   * be deleted; `unfinished` means the directory does not know the DID. A car the person moved to
+   * another account of theirs reads `sold` (listCars says `moved`).
    */
   state: CarState;
   /** As CarDeletion.priorErasRetained, for an `active` car; empty otherwise. */
