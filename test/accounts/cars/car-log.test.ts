@@ -135,9 +135,38 @@ describe("erasOf: dimo_move re-commits the current era", () => {
     });
   });
 
-  it("applies a move without reading its effectiveAt, as resolution does", () => {
-    const odd: Operation = { ...signedVector("car-move"), effectiveAt: "not a time" };
-    expect(erasOf(entries([signedVector("car-genesis-k1-custody"), odd]))[0]!.commitment).toBe(moved);
+  it("skips a move whose effectiveAt does not parse as Go's RFC 3339, as resolution does (did-directory 3573583)", () => {
+    const genesis = vector("car-genesis-k1-custody").unsigned.controlCommitment;
+    const { effectiveAt: _at, ...absent } = signedVector("car-move");
+    const cases: [string, Operation][] = [
+      ["absent", absent as Operation],
+      ...(["", "2026-07-01 00:00:00", "2026-07-01", "not a time"] as const).map((at): [string, Operation] => [
+        JSON.stringify(at),
+        { ...signedVector("car-move"), effectiveAt: at },
+      ]),
+    ];
+    for (const [label, move] of cases) {
+      expect(erasOf(entries([signedVector("car-genesis-k1-custody"), move])), label).toEqual([
+        { number: 0, commitment: genesis, start: null, openedBy: "genesis" },
+      ]);
+    }
+    // A fraction or an offset parses, as Go's time.Parse(time.RFC3339) reads them; the time itself is not used.
+    for (const at of ["2026-07-01T00:00:00.5Z", "2026-07-01T02:00:00+02:00"]) {
+      expect(
+        erasOf(entries([signedVector("car-genesis-k1-custody"), { ...signedVector("car-move"), effectiveAt: at }]))[0]!
+          .commitment,
+        at
+      ).toBe(moved);
+    }
+  });
+
+  it("reads a transfer's or a revoke_since's times the same way: one Go's RFC 3339 refuses opens no era", () => {
+    for (const at of ["2026-06-01 00:00:00", "2026-06-01"]) {
+      const transfer = { ...signedVector("car-transfer"), effectiveAt: at };
+      expect(erasOf(entries([signedVector("car-genesis-k1-custody"), transfer])), at).toHaveLength(1);
+      const revoke = { ...signedVector("car-revoke-since"), revokeSince: at };
+      expect(erasOf(entries([signedVector("car-genesis-k1-custody"), revoke])), at).toHaveLength(1);
+    }
   });
 
   it("ignores a move with no commitment, and a move before any era", () => {

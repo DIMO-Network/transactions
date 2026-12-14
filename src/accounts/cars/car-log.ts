@@ -1,3 +1,4 @@
+import { isRfc3339 } from "../core/car-ops.js";
 import {
   type CarDeleteMode,
   type ControlOpening,
@@ -26,14 +27,17 @@ export type EraOpener = "genesis" | "revoke_since" | "protected_transfer" | "era
  */
 export type LogEra = { number: number; commitment: string; start: string | null; openedBy: EraOpener };
 
-const parses = (t: string | undefined): t is string => t !== undefined && Number.isFinite(Date.parse(t));
+/** A time resolution reads: one Go's time.Parse(time.RFC3339) parses (did-directory's parseTimestamp). */
+const parses = (t: string | undefined): t is string => isRfc3339(t);
 
 /**
  * The eras of a verified car log, as did-directory resolves them: the genesis commitment opens era
  * 0; each dimo_transfer or dimo_revoke_since starts the next at its effectiveAt with its own
- * commitment; a dimo_move replaces the current era's commitment and nothing else (its effectiveAt
- * is not read). A plc_operation on a car keeps the commitment (the directory refuses any other),
- * and nothing after the tombstone counts.
+ * commitment; a dimo_move replaces the current era's commitment and nothing else (its time is not
+ * used). A plc_operation on a car keeps the commitment (the directory refuses any other), and
+ * nothing after the tombstone counts. A transfer, revoke_since or move without a commitment, or
+ * whose effectiveAt (or revokeSince) does not parse as Go's RFC 3339, is skipped, as resolution
+ * skips it (did-directory 3573583 for the move).
  */
 export function erasOf(log: readonly AuditEntry[]): LogEra[] {
   const eras: LogEra[] = [];
@@ -60,7 +64,7 @@ export function erasOf(log: readonly AuditEntry[]): LogEra[] {
         break;
       }
       case "dimo_move":
-        if (cur && op.controlCommitment !== undefined) cur.commitment = op.controlCommitment;
+        if (cur && op.controlCommitment !== undefined && parses(op.effectiveAt)) cur.commitment = op.controlCommitment;
         break;
       case "plc_tombstone":
         deactivated = true;

@@ -63,11 +63,16 @@ type WireEra = {
   revocations?: { from: string; to: string }[];
 };
 
+/** A time as Go's time.Parse(time.RFC3339) reads it (did-directory's parseTimestamp), shape only. */
+const goTime = (t: string | undefined): t is string =>
+  t !== undefined && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(t);
+
 /**
  * The control state did-directory's ResolveControlState makes from a log, in /control's JSON
  * (false and absent fields omitted). Test-only: the fakes serve it, and it is checked against the
  * control-state vectors. A move re-commits the current era; a hard delete walks back across the
- * eras a revoke_since or an erasable transfer opened, to hardDeletedFrom (absent: the genesis).
+ * eras a revoke_since or an erasable transfer opened, to hardDeletedFrom (absent: the genesis). A
+ * transfer, revoke_since or move whose times do not parse is skipped, as resolution skips it.
  */
 export function resolveControl(did: string, ops: readonly Operation[]): Record<string, unknown> {
   const eras: WireEra[] = [];
@@ -85,7 +90,7 @@ export function resolveControl(did: string, ops: readonly Operation[]): Record<s
         opened.push("stops");
       }
     } else if (op.type === "dimo_transfer") {
-      if (!cur || op.effectiveAt === undefined || op.controlCommitment === undefined) continue;
+      if (!cur || !goTime(op.effectiveAt) || op.controlCommitment === undefined) continue;
       cur.end = op.effectiveAt;
       eras.push({ number: cur.number + 1, start: op.effectiveAt, end: null, controlCommitment: op.controlCommitment });
       const m = op.services.dimo_prior_era;
@@ -93,7 +98,7 @@ export function resolveControl(did: string, ops: readonly Operation[]): Record<s
         Object.keys(op.services).length === 1 && m?.type === "DimoPriorEraMode" && m.endpoint === "erasable";
       opened.push(erasable ? "joins" : "stops");
     } else if (op.type === "dimo_revoke_since") {
-      if (!cur || !op.revokeSince || !op.effectiveAt || op.controlCommitment === undefined) continue;
+      if (!cur || !goTime(op.revokeSince) || !goTime(op.effectiveAt) || op.controlCommitment === undefined) continue;
       cur.revocations = [...(cur.revocations ?? []), { from: op.revokeSince, to: op.effectiveAt }];
       cur.end = op.effectiveAt;
       eras.push({
@@ -105,7 +110,8 @@ export function resolveControl(did: string, ops: readonly Operation[]): Record<s
       });
       opened.push("joins");
     } else if (op.type === "dimo_move") {
-      if (cur && op.controlCommitment !== undefined) cur.controlCommitment = op.controlCommitment;
+      if (cur && op.controlCommitment !== undefined && goTime(op.effectiveAt))
+        cur.controlCommitment = op.controlCommitment;
     } else {
       if (cur) {
         if (cur.end === null && op.effectiveAt !== undefined) cur.end = op.effectiveAt;

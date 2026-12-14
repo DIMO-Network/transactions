@@ -123,7 +123,8 @@ export function buildCarTombstone(prevCid: string, effectiveAt: Date, mode: CarD
 /** RFC 3339 as Go's time.Parse(time.RFC3339) reads it: a fraction is allowed, the offset is Z or ±hh:mm. */
 const RFC3339 = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-](\d{2}):(\d{2}))$/;
 
-function isRfc3339(s: string): boolean {
+/** Whether `s` parses as Go's time.Parse(time.RFC3339) parses it (did-directory's parseTimestamp). */
+export function isRfc3339(s: unknown): s is string {
   const m = typeof s === "string" ? RFC3339.exec(s) : null;
   if (!m) return false;
   const [y, mo, d, h, mi, sec] = m.slice(1, 7).map(Number) as [number, number, number, number, number, number];
