@@ -15,7 +15,14 @@ import {
   verifyCustodyAcceptance,
 } from "../core/index.js";
 import type { AuditEntry } from "../directory/client.js";
-import { DeactivatedError, DirectoryRejectedError, HeadMovedError, InvalidDidError, UsageError } from "../errors.js";
+import {
+  AccountSdkError,
+  DeactivatedError,
+  DirectoryRejectedError,
+  HeadMovedError,
+  InvalidDidError,
+  UsageError,
+} from "../errors.js";
 import { custodyChangeAt, erasOf, logState } from "./car-log.js";
 import { type CarEntry, readOpening, VEHICLE_CONTROL } from "./cars.js";
 import type { CarsContext } from "./index.js";
@@ -58,6 +65,29 @@ export type SellCarOptions = {
   /** The device clock's offset from the servers', in ms: pass the session's clockOffsetMs (see MoveCarOptions). */
   clockOffsetMs?: number;
 };
+
+/**
+ * sellCar's sale did not happen (the directory refused the transfer, or signing failed: `cause`),
+ * and revoking the summary grant it had just made failed too (`revokeError`). The grant
+ * `summaryGrant` (its URI) still gives the buyer `summary:read` on the car: revoke it with
+ * revokeShare, or let the next startTransfer or sellCar of the car revoke it.
+ */
+export class SummaryGrantNotRevokedError extends AccountSdkError {
+  declare readonly code: "summary_grant_not_revoked";
+  readonly summaryGrant: string;
+  readonly revokeError: unknown;
+  constructor(summaryGrant: string, cause: unknown, revokeError: unknown) {
+    const why = (e: unknown) => (e instanceof Error ? e.message : String(e));
+    super(
+      "summary_grant_not_revoked",
+      `${why(cause)}; the summary grant ${summaryGrant} was not revoked: ${why(revokeError)}`,
+      { cause }
+    );
+    this.name = "SummaryGrantNotRevokedError";
+    this.summaryGrant = summaryGrant;
+    this.revokeError = revokeError;
+  }
+}
 
 /** The purpose of the summary grant sellCar makes. */
 export const SALE_SUMMARY_PURPOSE = "sale-summary";
@@ -163,16 +193,18 @@ export function decodeTransferAcceptance(code: string): TransferAcceptance {
 }
 
 /**
- * The sale's first step, the seller's (design S4): checks the person controls `car` now and
- * returns `{car, era}` (era: the current one, which the sale closes) for the buyer, as a code
- * with encodeTransferStart. Writes nothing. Throws InvalidDidError, UsageError `car_unknown` (no
- * opening) or `car_not_controlled`, DeactivatedError (a deleted car) or PolicyError
- * `custody_key_missing`, as moveCar does.
+ * The sale's first step, the seller's (design S4): checks the person controls `car` now, revokes
+ * every summary grant an earlier sale attempt of this era left (revokeLeftovers), and returns
+ * `{car, era}` (era: the current one, which the sale closes) for the buyer, as a code with
+ * encodeTransferStart. Throws InvalidDidError, UsageError `car_unknown` (no opening) or
+ * `car_not_controlled`, DeactivatedError (a deleted car) or PolicyError `custody_key_missing`, as
+ * moveCar does, before any revoke; a failed revoke throws its error.
  */
 export async function startTransfer(ctx: CarsContext, car: string): Promise<TransferStart> {
   if (!isCar(car)) throw new InvalidDidError(car);
   const opening = await readOpening(ctx, car);
   const { current } = await controlledHead(ctx, car, opening, await ctx.directory.auditLog(car));
+  await revokeLeftovers(ctx, await summaryGrants(ctx, car), current.start);
   return { car, era: current.number };
 }
 
@@ -224,18 +256,48 @@ export async function acceptTransfer(ctx: CarsContext, start: TransferStart): Pr
   return { car, to: ctx.person, era: accepted.era, custodyKey: custody.didKey, commitment: accepted.commitment, proof };
 }
 
-/** The seller's summary grant of `car` to `to` (sellCar's terms exactly), when it holds one. */
-async function heldSummaryGrant(ctx: CarsContext, car: string, to: string): Promise<string | undefined> {
-  const grants = await listShares(ctx);
+type Grant = Awaited<ReturnType<typeof listShares>>[number];
+
+/** The person's sale-summary grants of `car` (purpose SALE_SUMMARY_PURPOSE). */
+async function summaryGrants(ctx: CarsContext, car: string): Promise<Grant[]> {
+  return (await listShares(ctx)).filter((g) => g.vehicle === car && g.purpose === SALE_SUMMARY_PURPOSE);
+}
+
+/**
+ * Whether a grant was made in the era that started at `eraStart` (null: the genesis era, so
+ * always): issued at or after its start. A sale-summary grant made in the seller's current era
+ * is an attempt that did not land (a landed sale ends the seller's control); one from an earlier
+ * era is a landed sale's (the seller sold the car and later took it back), whose buyer keeps it.
+ */
+const madeInEra = (g: Grant, eraStart: string | null): boolean =>
+  eraStart === null || g.issuedAt.getTime() >= Date.parse(eraStart);
+
+/** The seller's summary grant to `to` made in the era that started at `eraStart`, with sellCar's terms exactly. */
+function summaryGrantTo(grants: readonly Grant[], to: string, eraStart: string | null): string | undefined {
   return grants.find(
     (g) =>
-      g.vehicle === car &&
       g.to === to &&
-      g.purpose === SALE_SUMMARY_PURPOSE &&
+      madeInEra(g, eraStart) &&
       sameSet(g.abilities, ["summary:read"]) &&
       g.validTo === undefined &&
       (g.clients ?? []).length === 0
   )?.uri;
+}
+
+/**
+ * Revokes the leftovers among `grants`: the sale-summary grants made in the current era (it
+ * started at `eraStart`) to anyone but `keep`, which sale attempts that did not land left
+ * behind. A failed revoke throws its error (the remaining leftovers stay; calling again retries).
+ */
+async function revokeLeftovers(
+  ctx: CarsContext,
+  grants: readonly Grant[],
+  eraStart: string | null,
+  keep?: string
+): Promise<void> {
+  for (const g of grants) {
+    if (g.to !== keep && madeInEra(g, eraStart)) await revokeShare(ctx, g.uri);
+  }
 }
 
 /**
@@ -261,13 +323,19 @@ function soldTo(log: readonly AuditEntry[], opening: ControlOpening, a: Transfer
   );
 }
 
-/** Revokes the summary grant of a sale that did not happen. A failure leaves it (listShares shows it). */
-async function withdraw(ctx: CarsContext, uri: string): Promise<void> {
+/**
+ * Revokes the summary grant of a sale that did not happen, then rethrows `err`. When the revoke
+ * fails too, throws SummaryGrantNotRevokedError (`err` as its cause): the grant stays until it is
+ * revoked (the next startTransfer or sellCar of the car does), or a retry of the same sale reuses
+ * it.
+ */
+async function withdraw(ctx: CarsContext, uri: string, err: unknown): Promise<never> {
   try {
     await revokeShare(ctx, uri);
-  } catch {
-    /* the grant stays; a retry of the same sale reuses it */
+  } catch (revokeErr) {
+    throw new SummaryGrantNotRevokedError(uri, err, revokeErr);
   }
+  throw err;
 }
 
 /**
@@ -277,7 +345,9 @@ async function withdraw(ctx: CarsContext, uri: string): Promise<void> {
  *    (as startTransfer), then verifies `acceptance`: custody acceptance v2, kind "transfer", of
  *    exactly this car, buyer, commitment and the era the sale opens (the current one plus one) by
  *    `acceptance.custodyKey`; anything else is PolicyError `custody_acceptance_invalid`.
- * 2. Grants the buyer `summary:read` on the car (purpose SALE_SUMMARY_PURPOSE, open-ended) while
+ * 2. Revokes the leftovers of earlier attempts of this era to anyone but this buyer
+ *    (revokeLeftovers; a failed revoke throws its error, before any grant or signature), then
+ *    grants the buyer `summary:read` on the car (purpose SALE_SUMMARY_PURPOSE, open-ended) while
  *    the car is still the seller's (shareCar refuses after): under the org host's default
  *    (retainHistory) the grant covers the seller's eras after the sale. The buyer reads the
  *    summary with this grant's URI, never the seller's raw data.
@@ -287,12 +357,14 @@ async function withdraw(ctx: CarsContext, uri: string): Promise<void> {
  * 4. Submits it; a lost answer counts once the verified head is this transfer.
  * 5. When the directory refuses it (HeadMovedError: the head moved; DirectoryRejectedError: a
  *    stale effectiveAt, or another 400), or signing fails, the summary grant is revoked and the
- *    error is rethrown as is. When the outcome is unknown (a network error, a 5xx), the grant is
- *    kept, since the sale may have landed.
+ *    error is rethrown as is; when that revoke fails too, SummaryGrantNotRevokedError is thrown
+ *    (the error as its cause; the grant stays until the next startTransfer or sellCar). When
+ *    the outcome is unknown (a network error, a 5xx), the grant is kept, since the sale may have
+ *    landed.
  *
  * Nothing is written before step 2. Call it again after any failure: once the log shows this
  * sale it returns it (with the summary grant step 2 made), signing nothing; before that, a
- * summary grant an earlier call left is reused, never duplicated. `car` is the car the person
+ * summary grant to this buyer an earlier call of this era left is reused, never duplicated. `car` is the car the person
  * means to sell: an acceptance naming any other car is UsageError `transfer_car_mismatch`. Throws
  * that, InvalidDidError, PolicyError `prior_era_invalid` (`opts.erasable` not a boolean) or
  * UsageError `self_transfer` (the acceptance is the seller's own) before any request; UsageError
@@ -329,7 +401,8 @@ export async function sellCar(
   const log = await ctx.directory.auditLog(car);
   if (soldTo(log, opening, acceptance)) {
     // An earlier call's sale landed (it stopped after its submit): return it.
-    const summaryGrant = await heldSummaryGrant(ctx, car, acceptance.to);
+    const closed = erasOf(log)[acceptance.era - 1]!;
+    const summaryGrant = summaryGrantTo(await summaryGrants(ctx, car), acceptance.to, closed.start);
     if (summaryGrant === undefined) {
       throw new UsageError(
         "car_not_controlled",
@@ -366,8 +439,10 @@ export async function sellCar(
     priorEra: opts.erasable ? "erasable" : "protected",
   });
 
+  const grants = await summaryGrants(ctx, car);
+  await revokeLeftovers(ctx, grants, current.start, acceptance.to);
   const summaryGrant =
-    (await heldSummaryGrant(ctx, car, acceptance.to)) ??
+    summaryGrantTo(grants, acceptance.to, current.start) ??
     (
       await shareCar(ctx, {
         vehicle: car,
@@ -380,13 +455,12 @@ export async function sellCar(
   try {
     signed = { ...unsigned, sig: await key.sign(encodeSigningPayload(unsigned)) };
   } catch (err) {
-    await withdraw(ctx, summaryGrant);
-    throw err;
+    return withdraw(ctx, summaryGrant, err);
   }
   try {
     await submitCustodyChange(ctx, car, signed);
   } catch (err) {
-    if (err instanceof HeadMovedError || err instanceof DirectoryRejectedError) await withdraw(ctx, summaryGrant);
+    if (err instanceof HeadMovedError || err instanceof DirectoryRejectedError) return withdraw(ctx, summaryGrant, err);
     throw err;
   }
   return { car, era: accepted.era, summaryGrant };

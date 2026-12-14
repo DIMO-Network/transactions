@@ -18,6 +18,7 @@ import {
   sellCar,
   shareCar,
   startTransfer,
+  SummaryGrantNotRevokedError,
   type TransferAcceptance,
   VEHICLE_CONTROL,
 } from "../../../src/accounts/cars/index.js";
@@ -37,7 +38,17 @@ import {
   NetworkError,
 } from "../../../src/accounts/errors.js";
 import { vector } from "../helpers.js";
-import { account, BUYER, type Events, fakeDirectory, freshPersonLog, PERSON, VECTOR_CAR } from "./fakes.js";
+import {
+  account,
+  BUYER,
+  type Events,
+  fakeDirectory,
+  freshPersonLog,
+  GRANTEE,
+  NOW,
+  PERSON,
+  VECTOR_CAR,
+} from "./fakes.js";
 
 /** A third person: another buyer. */
 const THIRD = vector("genesis-wallet-k1-signing-alias").did;
@@ -510,6 +521,133 @@ describe("the sale refuses", () => {
     await accepted(next.seller, next.buyer, next.car);
     await deleteCar(next.seller.ctx, { car: next.car, mode: "soft" });
     await expect(claimCar(next.buyer.ctx, next.car)).rejects.toBeInstanceOf(DeactivatedError);
+  });
+});
+
+describe("leftover summary grants (sale attempts that did not land)", () => {
+  /** The seller's sale-summary grant to `buyer` left by an attempt whose outcome was unknown. */
+  async function leftover(s: Awaited<ReturnType<typeof sellerAndBuyer>>, buyer: Party) {
+    const acceptance = await acceptTransfer(buyer.ctx, handMadeStart(s));
+    s.directory.state.failSubmit = 1;
+    await expect(sellCar(s.seller.ctx, s.car, acceptance, { erasable: false })).rejects.toThrow("directory down");
+    return acceptance;
+  }
+  /** The era-0 start code made by hand: startTransfer would sweep the leftover itself (tested on its own). */
+  const handMadeStart = (s: Awaited<ReturnType<typeof sellerAndBuyer>>) => ({ car: s.car, era: 0 });
+  const summaryGrantees = async (p: Party) =>
+    (await listShares(p.ctx)).filter((g) => g.purpose === SALE_SUMMARY_PURPOSE).map((g) => g.to);
+
+  it("a leftover sale-summary grant to buyer X is revoked when the seller sells to buyer Y", async () => {
+    const s = await sellerAndBuyer();
+    await leftover(s, s.buyer); // X = BUYER
+    expect(await summaryGrantees(s.seller)).toEqual([BUYER]);
+    const y = account(THIRD, s.directory, s.events, 0x4000);
+    const toY = await acceptTransfer(y.ctx, handMadeStart(s));
+    s.events.length = 0;
+
+    const sale = await sellCar(s.seller.ctx, s.car, toY, { erasable: false });
+
+    // X's leftover is revoked before Y's grant is made, and both before the transfer.
+    expect(s.events.filter((e) => e.endsWith("delegation") || e === "submit car")).toEqual([
+      "delete network.dimo.delegation",
+      "create network.dimo.delegation",
+      "submit car",
+    ]);
+    expect((await listShares(s.seller.ctx)).map((g) => [g.to, g.uri])).toEqual([[THIRD, sale.summaryGrant]]);
+    expect(await claimCar(y.ctx, s.car)).toMatchObject({ state: "active" });
+  });
+
+  it("startTransfer revokes leftovers, and nothing else", async () => {
+    const s = await sellerAndBuyer();
+    await leftover(s, s.buyer);
+    // A second leftover, to another buyer, as a sweep that failed leaves it (sellCar to that buyer
+    // would have revoked the first).
+    await shareCar(s.seller.ctx, {
+      vehicle: s.car,
+      to: THIRD,
+      abilities: ["summary:read"],
+      purpose: SALE_SUMMARY_PURPOSE,
+    });
+    // Grants the sweep must keep: an app's grant of the car, and a sale-summary grant of another car.
+    const { did: otherCar } = await addCar(s.seller.ctx);
+    await shareCar(s.seller.ctx, { vehicle: s.car, to: GRANTEE, abilities: ["telemetry:read"] });
+    await shareCar(s.seller.ctx, {
+      vehicle: otherCar,
+      to: BUYER,
+      abilities: ["summary:read"],
+      purpose: SALE_SUMMARY_PURPOSE,
+    });
+    expect(await summaryGrantees(s.seller)).toEqual([BUYER, THIRD, BUYER]);
+
+    expect(await startTransfer(s.seller.ctx, s.car)).toEqual({ car: s.car, era: 0 });
+
+    expect((await listShares(s.seller.ctx)).map((g) => [g.vehicle, g.to, g.purpose])).toEqual([
+      [s.car, GRANTEE, "login"],
+      [otherCar, BUYER, SALE_SUMMARY_PURPOSE],
+    ]);
+  });
+
+  it("a failed revoke propagates: from sellCar before any grant or signature, and from startTransfer", async () => {
+    const s = await sellerAndBuyer();
+    await leftover(s, s.buyer);
+    const y = account(THIRD, s.directory, s.events, 0x4000);
+    const toY = await acceptTransfer(y.ctx, handMadeStart(s));
+    s.seller.orgHost.createRecord.mockClear();
+    s.directory.submit.mockClear();
+    const signs = s.seller.keys.made[0]!.sign.mock.calls.length;
+
+    s.seller.orgHost.deleteRecord.mockRejectedValueOnce(new Error("org host down"));
+    await expect(sellCar(s.seller.ctx, s.car, toY, { erasable: false })).rejects.toThrow("org host down");
+    expect(s.seller.orgHost.createRecord).not.toHaveBeenCalled();
+    expect(s.directory.submit).not.toHaveBeenCalled();
+    expect(s.seller.keys.made[0]!.sign.mock.calls.length).toBe(signs);
+    expect(await summaryGrantees(s.seller)).toEqual([BUYER]);
+
+    s.seller.orgHost.deleteRecord.mockRejectedValueOnce(new Error("org host down"));
+    await expect(startTransfer(s.seller.ctx, s.car)).rejects.toThrow("org host down");
+    expect(await summaryGrantees(s.seller)).toEqual([BUYER]);
+
+    // Once the host answers, the sale goes through and the leftover is gone.
+    await sellCar(s.seller.ctx, s.car, toY, { erasable: false });
+    expect(await summaryGrantees(s.seller)).toEqual([THIRD]);
+  });
+
+  it("a refused submit whose grant cannot be revoked says so: SummaryGrantNotRevokedError, the refusal its cause", async () => {
+    const { directory, seller, buyer, car } = await sellerAndBuyer();
+    const acceptance = await accepted(seller, buyer, car);
+    const refusal = new HeadMovedError("directory head moved");
+    const revokeFailure = new Error("org host down");
+    directory.submit.mockRejectedValueOnce(refusal);
+    seller.orgHost.deleteRecord.mockRejectedValueOnce(revokeFailure);
+
+    const err = await sellCar(seller.ctx, car, acceptance, { erasable: false }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SummaryGrantNotRevokedError);
+    const e = err as SummaryGrantNotRevokedError;
+    expect(e).toMatchObject({ name: "SummaryGrantNotRevokedError", code: "summary_grant_not_revoked" });
+    expect(e.cause).toBe(refusal);
+    expect(e.revokeError).toBe(revokeFailure);
+    expect(e.message).toMatch(/directory head moved.*not revoked.*org host down/);
+    expect(await listShares(seller.ctx)).toEqual([expect.objectContaining({ uri: e.summaryGrant, to: BUYER })]);
+  });
+
+  it("a landed earlier sale's grant is not a leftover: the seller who bought the car back keeps it", async () => {
+    const s = await sellerAndBuyer();
+    const first = await sellCar(s.seller.ctx, s.car, await accepted(s.seller, s.buyer, s.car), { erasable: false });
+    // The buyer sells it back to the seller an hour later.
+    const later = new Date(NOW.getTime() + 3_600_000);
+    s.seller.ctx.now = () => later;
+    s.buyer.ctx.now = () => later;
+    const back = await acceptTransfer(s.seller.ctx, await startTransfer(s.buyer.ctx, s.car));
+    await sellCar(s.buyer.ctx, s.car, back, { erasable: false });
+    expect(await claimCar(s.seller.ctx, s.car)).toMatchObject({ state: "active" });
+
+    // The seller sells again, to a third person: the grant of the first sale stays.
+    const third = account(THIRD, s.directory, s.events, 0x4000);
+    const start = await startTransfer(s.seller.ctx, s.car);
+    expect(start.era).toBe(2);
+    await sellCar(s.seller.ctx, s.car, await acceptTransfer(third.ctx, start), { erasable: false });
+    expect((await listShares(s.seller.ctx)).map((g) => g.to)).toEqual([BUYER, THIRD]);
+    expect((await listShares(s.seller.ctx))[0]!.uri).toBe(first.summaryGrant);
   });
 });
 

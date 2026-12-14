@@ -47,6 +47,7 @@ export {
   sellCar,
   type SellCarOptions,
   startTransfer,
+  SummaryGrantNotRevokedError,
   type TransferAcceptance,
   type TransferStart,
 } from "./transfer.js";

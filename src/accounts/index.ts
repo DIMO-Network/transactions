@@ -129,6 +129,7 @@ export {
   shareCar,
   type ShareCarArgs,
   startTransfer,
+  SummaryGrantNotRevokedError,
   type TransferAcceptance,
   type TransferStart,
   VEHICLE_CONTROL,

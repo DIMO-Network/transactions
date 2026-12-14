@@ -54,6 +54,7 @@ describe("error hierarchy", () => {
         "SignInTokenError",
         "SoleOrgAdminError",
         "SponsorshipError",
+        "SummaryGrantNotRevokedError",
         "TurnkeyError",
         "UnexpectedDidStateError",
         "UsageError",
