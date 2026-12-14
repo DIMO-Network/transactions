@@ -324,10 +324,13 @@ describe("the three-step sale", () => {
     const acceptance = await accepted(seller, buyer, car);
     const realCreate = seller.orgHost.createRecord.getMockImplementation()!;
     seller.orgHost.createRecord.mockImplementationOnce(async (org: string, c: string, body: unknown) => {
-      seller.ctx.now = () => new Date(NOW.getTime() + 10 * 60_000); // a sign-in prompt for the grant took 10 minutes
+      // A sign-in prompt for the grant took 10 minutes, on the device and on the directory.
+      seller.ctx.now = () => new Date(NOW.getTime() + 10 * 60_000);
+      directory.state.now = seller.ctx.now;
       return realCreate(org, c, body);
     });
 
+    // An effectiveAt read before the grant (12:00) would be out of the directory's 5-minute window.
     await sellCar(seller.ctx, car, acceptance, { erasable: false });
 
     expect(directory.logs.get(car)!.at(-1)!.effectiveAt).toBe("2026-11-30T12:10:00Z");
@@ -749,6 +752,7 @@ describe("leftover summary grants (sale attempts that did not land)", () => {
     const later = new Date(NOW.getTime() + 3_600_000);
     s.seller.ctx.now = () => later;
     s.buyer.ctx.now = () => later;
+    s.directory.state.now = () => later;
     const back = await acceptTransfer(s.seller.ctx, await startTransfer(s.buyer.ctx, s.car));
     await sellCar(s.buyer.ctx, s.car, back, { erasable: false });
     expect(await claimCar(s.seller.ctx, s.car)).toMatchObject({ state: "active" });

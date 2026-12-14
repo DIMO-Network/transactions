@@ -10,6 +10,7 @@ import {
 import type { DirectoryClient } from "../../../src/accounts/directory/client.js";
 import { verifyAuditLog } from "../../../src/accounts/directory/verify.js";
 import {
+  DeactivatedError,
   DidExistsError,
   DidNotFoundError,
   DirectoryRejectedError,
@@ -34,23 +35,76 @@ function signedBy(op: Operation, keys: readonly string[]): boolean {
   return keys.some((k) => verifyOpSignature(payload, sig, k));
 }
 
+/** did-directory's MaxClockSkew: how far a signed effectiveAt may be from the directory's clock. */
+const MAX_CLOCK_SKEW_MS = 5 * 60_000;
+
+/** The start of the log's current control era (the last transfer's or revoke_since's effectiveAt), or null for the genesis era. */
+function eraStart(log: readonly Operation[]): string | null {
+  let start: string | null = null;
+  for (const op of log) {
+    if ((op.type === "dimo_transfer" || op.type === "dimo_revoke_since") && op.effectiveAt !== undefined) {
+      start = op.effectiveAt;
+    }
+  }
+  return start;
+}
+
 /**
- * An in-memory directory: logs per DID; submit enforces prev and checks the signature (a bad one is
- * DirectoryRejectedError, as the directory's 400). `failSubmit` makes the next submits throw.
+ * did-directory's time rules (internal/did/operation.go ValidateTransition) for an operation on a
+ * controlled DID whose head is `log`'s last: a transfer, move or revoke_since, and a tombstone,
+ * need an effectiveAt within 5 minutes of the directory's clock `now`; a transfer's or move's
+ * must be strictly after the current era's start, a tombstone's not before it. The refusal's
+ * text, as the directory words it, or undefined.
+ */
+function transitionRefusal(log: readonly Operation[], op: Operation, now: Date): string | undefined {
+  const controlled = log.at(-1)!.controlCommitment !== undefined;
+  const custodyChange = op.type === "dimo_transfer" || op.type === "dimo_move";
+  if (!custodyChange && op.type !== "dimo_revoke_since" && !(op.type === "plc_tombstone" && controlled)) {
+    return undefined;
+  }
+  if (op.effectiveAt === undefined || !Number.isFinite(Date.parse(op.effectiveAt))) {
+    return op.type === "plc_tombstone"
+      ? "deactivating a controlled DID requires effectiveAt"
+      : `${op.type} requires effectiveAt`;
+  }
+  const at = Date.parse(op.effectiveAt);
+  if (Math.abs(at - now.getTime()) > MAX_CLOCK_SKEW_MS) return "effectiveAt must be within 5m0s of the directory clock";
+  const start = eraStart(log);
+  if (start === null) return undefined;
+  if (custodyChange && !(at > Date.parse(start))) return `effectiveAt must be after the current era start ${start}`;
+  if (op.type === "plc_tombstone" && at < Date.parse(start)) {
+    return `effectiveAt must be within the current era (starts ${start})`;
+  }
+  return undefined;
+}
+
+/**
+ * An in-memory directory: logs per DID. submit checks an update in did-directory's order
+ * (internal/handlers/validate.go checkUpdate): a deactivated head (400), prev (409, HeadMovedError),
+ * the signature (400), then the transition's time rules (400, transitionRefusal) on its clock
+ * `state.now`; each refusal worded as the directory words it. `failSubmit` makes the next submits
+ * throw. `people` are person DIDs it resolves without a log of theirs; resolve throws
+ * DeactivatedError for a DID whose log ends in a tombstone, as the real client does on a 410.
  */
 export function fakeDirectory(events: Events, seed: Record<string, Operation[]> = {}) {
   const logs = new Map<string, Operation[]>(Object.entries(seed).map(([k, v]) => [k, [...v]]));
-  const state = { failSubmit: 0 };
+  const state = { failSubmit: 0, now: (): Date => NOW };
+  const people = new Set<string>();
   const fake = {
     logs,
     state,
+    people,
     head: vi.fn(async (did: string) => {
       const log = logs.get(did);
       if (!log) throw new Error(`no ${did}`);
       const op = log.at(-1)!;
       return { cid: computeCid(op), op };
     }),
-    resolve: vi.fn(async (did: string) => (logs.has(did) ? { id: did } : null)),
+    resolve: vi.fn(async (did: string) => {
+      const log = logs.get(did);
+      if (log?.at(-1)!.type === "plc_tombstone") throw new DeactivatedError(did);
+      return log || people.has(did) ? { id: did } : null;
+    }),
     /** The log as the real client returns it: through verifyAuditLog. */
     auditLog: vi.fn(async (did: string) => {
       const log = logs.get(did);
@@ -72,14 +126,21 @@ export function fakeDirectory(events: Events, seed: Record<string, Operation[]> 
       const log = logs.get(did);
       if (op.prev === null) {
         if (log) throw new DidExistsError("exists");
-        if (!signedBy(op, op.rotationKeys.slice(0, 1))) throw new DirectoryRejectedError("genesis signature invalid");
+        if (!signedBy(op, op.rotationKeys.slice(0, 1))) {
+          throw new DirectoryRejectedError("invalid signature: genesis signature invalid");
+        }
       } else {
-        const head = log?.at(-1);
-        if (!head || computeCid(head) !== op.prev) throw new HeadMovedError("moved");
-        if (!signedBy(op, head.rotationKeys)) throw new DirectoryRejectedError("update signature invalid");
-        if (head.type === "plc_tombstone") throw new DirectoryRejectedError("DID has been deactivated");
-        if (op.type === "plc_tombstone" && head.controlCommitment !== undefined && !op.effectiveAt)
-          throw new DirectoryRejectedError("deactivating a controlled DID requires effectiveAt");
+        if (!log) throw new DirectoryRejectedError("invalid create operation: a genesis has no prev");
+        const head = log.at(-1)!;
+        if (head.type === "plc_tombstone") {
+          throw new DirectoryRejectedError("invalid transition: DID has been deactivated");
+        }
+        if (computeCid(head) !== op.prev) throw new HeadMovedError("prev CID does not match current head");
+        if (!signedBy(op, head.rotationKeys)) {
+          throw new DirectoryRejectedError("invalid signature: update signature invalid");
+        }
+        const refused = transitionRefusal(log, op, state.now());
+        if (refused !== undefined) throw new DirectoryRejectedError(`invalid transition: ${refused}`);
       }
       logs.set(did, [...(log ?? []), op]);
       events.push(`submit ${did === PERSON ? "person" : "car"}`);
@@ -208,6 +269,8 @@ export function account(
     custody: custody ?? keys,
   });
   made.ctx.person = person;
+  // The person's DID resolves (sellCar checks the buyer's does).
+  directory.people.add(person);
   return { ...made, keys };
 }
 
@@ -251,6 +314,7 @@ export async function vectorCarCtx(opts: {
   const made = makeCtx({ directory, orgHost, custody, events });
   made.ctx.person = person;
   made.ctx.now = () => opts.now ?? new Date("2026-12-08T12:00:00.734Z");
+  directory.state.now = made.ctx.now;
   events.length = 0;
   orgHost.putRecord.mockClear();
   return { ...made, signers };
