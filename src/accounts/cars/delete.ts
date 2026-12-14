@@ -49,8 +49,11 @@ export interface PendingCarDeletion {
   signedTombstone: Operation;
   /** As CarDeletion.priorErasRetained. */
   priorErasRetained: number[] | null;
-  /** As CarDeletion.priorErasErased. */
-  priorErasErased: number[];
+  /**
+   * As CarDeletion.priorErasErased. Missing from a pending deletion an older SDK saved: resuming
+   * it reads as empty (the result's own list is always there).
+   */
+  priorErasErased?: number[];
 }
 
 /** A car deletion the directory applied. */

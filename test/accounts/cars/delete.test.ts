@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 
 import {
   CarDeleteIncompleteError,
+  type CarDeletion,
   deleteCar,
   type PendingCarDeletion,
   previewCarDelete,
@@ -304,11 +305,15 @@ describe("a deletion is resumable and never signs twice", () => {
   it("a pending deletion saved before priorErasErased existed still resumes: the list reads as empty", async () => {
     const { ctx, directory, pending } = await failedOnce();
     const { priorErasErased: _gone, ...old } = pending;
-    const res = await resumeCarDelete(ctx, old as PendingCarDeletion);
+    // The pending type says the field may be missing (one an older SDK saved); the result always has it.
+    expectTypeOf<PendingCarDeletion["priorErasErased"]>().toEqualTypeOf<number[] | undefined>();
+    expectTypeOf<CarDeletion["priorErasErased"]>().toEqualTypeOf<number[]>();
+    const saved: PendingCarDeletion = old;
+    const res = await resumeCarDelete(ctx, saved);
     expect(res).toMatchObject({ cid: vector("car-tombstone-hard").cid, priorErasErased: [] });
     expect(directory.logs.get(VECTOR_CAR)!.at(-1)).toEqual(signedVector("car-tombstone-hard"));
     // Already applied: the same answer, read from the head.
-    await expect(resumeCarDelete(ctx, old as PendingCarDeletion)).resolves.toMatchObject({ priorErasErased: [] });
+    await expect(resumeCarDelete(ctx, saved)).resolves.toMatchObject({ priorErasErased: [] });
   });
 
   it("resuming a deletion the directory already applied returns done, with no submit", async () => {
