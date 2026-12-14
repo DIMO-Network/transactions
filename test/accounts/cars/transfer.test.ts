@@ -97,7 +97,7 @@ describe("the three-step sale", () => {
     events.length = 0;
 
     // 3. The seller sells: the summary grant first, while the car is still the seller's, then the transfer.
-    const sale = await sellCar(seller.ctx, decodeTransferAcceptance(encodeTransferAcceptance(acceptance)), {
+    const sale = await sellCar(seller.ctx, car, decodeTransferAcceptance(encodeTransferAcceptance(acceptance)), {
       erasable: false,
     });
     expect(sale).toEqual({
@@ -155,7 +155,7 @@ describe("the three-step sale", () => {
     const { directory, seller, buyer, car } = await sellerAndBuyer();
     const acceptance = await accepted(seller, buyer, car);
 
-    await sellCar(seller.ctx, acceptance, { erasable: true });
+    await sellCar(seller.ctx, car, acceptance, { erasable: true });
 
     expect(directory.logs.get(car)!.at(-1)).toMatchObject({
       type: "dimo_transfer",
@@ -170,7 +170,9 @@ describe("the three-step sale", () => {
     const acceptance = await accepted(seller, buyer, car);
     events.length = 0;
     for (const opts of [{}, { erasable: "true" }, { erasable: 1 }, undefined]) {
-      await expect(sellCar(seller.ctx, acceptance, opts as unknown as { erasable: boolean })).rejects.toMatchObject({
+      await expect(
+        sellCar(seller.ctx, car, acceptance, opts as unknown as { erasable: boolean })
+      ).rejects.toMatchObject({
         name: "PolicyError",
         code: "prior_era_invalid",
       });
@@ -192,7 +194,7 @@ describe("the three-step sale", () => {
     const err = refusal();
     directory.submit.mockRejectedValueOnce(err);
 
-    await expect(sellCar(seller.ctx, acceptance, { erasable: false })).rejects.toBe(err);
+    await expect(sellCar(seller.ctx, car, acceptance, { erasable: false })).rejects.toBe(err);
 
     // The grant was made, then revoked; the car did not change hands.
     expect(DELEGATION_EVENTS(events)).toEqual(["create network.dimo.delegation", "delete network.dimo.delegation"]);
@@ -203,7 +205,7 @@ describe("the three-step sale", () => {
     await expect(claimCar(buyer.ctx, car)).rejects.toMatchObject({ name: "UsageError", code: "not_yet" });
 
     // The same acceptance sells on the next try, with one fresh grant.
-    const sale = await sellCar(seller.ctx, acceptance, { erasable: false });
+    const sale = await sellCar(seller.ctx, car, acceptance, { erasable: false });
     expect((await listShares(seller.ctx)).map((g) => g.uri)).toEqual([sale.summaryGrant]);
     expect(await claimCar(buyer.ctx, car)).toMatchObject({ state: "active" });
   });
@@ -213,13 +215,13 @@ describe("the three-step sale", () => {
     const acceptance = await accepted(seller, buyer, car);
     directory.state.failSubmit = 1; // a plain failure: neither a refusal nor known to have landed
 
-    await expect(sellCar(seller.ctx, acceptance, { erasable: false })).rejects.toThrow("directory down");
+    await expect(sellCar(seller.ctx, car, acceptance, { erasable: false })).rejects.toThrow("directory down");
     const kept = await listShares(seller.ctx);
     expect(kept).toHaveLength(1);
     expect(directory.logs.get(car)).toHaveLength(1);
 
     seller.orgHost.createRecord.mockClear();
-    const sale = await sellCar(seller.ctx, acceptance, { erasable: false });
+    const sale = await sellCar(seller.ctx, car, acceptance, { erasable: false });
     expect(seller.orgHost.createRecord).not.toHaveBeenCalled();
     expect(sale.summaryGrant).toBe(kept[0]!.uri);
     expect(await listShares(seller.ctx)).toHaveLength(1);
@@ -235,7 +237,7 @@ describe("the three-step sale", () => {
       throw new HeadMovedError("directory head moved"); // e.g. a retried request that found its own op
     });
 
-    const sale = await sellCar(seller.ctx, acceptance, { erasable: false });
+    const sale = await sellCar(seller.ctx, car, acceptance, { erasable: false });
     expect(sale.era).toBe(1);
     expect((await listShares(seller.ctx)).map((g) => g.uri)).toEqual([sale.summaryGrant]);
     expect(directory.logs.get(car)!.filter((op) => op.type === "dimo_transfer")).toHaveLength(1);
@@ -257,7 +259,7 @@ describe("the three-step sale", () => {
       return realAudit(did);
     });
 
-    await expect(sellCar(seller.ctx, acceptance, { erasable: true })).rejects.toBeInstanceOf(NetworkError);
+    await expect(sellCar(seller.ctx, car, acceptance, { erasable: true })).rejects.toBeInstanceOf(NetworkError);
     expect(directory.logs.get(car)!.at(-1)!.type).toBe("dimo_transfer");
     const kept = await listShares(seller.ctx);
     expect(kept).toHaveLength(1); // the outcome was unknown: the grant stays
@@ -265,7 +267,7 @@ describe("the three-step sale", () => {
     down = false;
     directory.submit.mockClear();
     const signs = seller.keys.made[0]!.sign.mock.calls.length;
-    expect(await sellCar(seller.ctx, acceptance, { erasable: true })).toEqual({
+    expect(await sellCar(seller.ctx, car, acceptance, { erasable: true })).toEqual({
       car,
       era: 1,
       summaryGrant: kept[0]!.uri,
@@ -324,7 +326,7 @@ describe("the three-step sale", () => {
       ["another custody key", { ...acceptance, custodyKey: seller.keys.made[0]!.didKey }],
     ];
     for (const [what, a] of refused) {
-      await expect(sellCar(seller.ctx, a, { erasable: false }), what).rejects.toMatchObject({
+      await expect(sellCar(seller.ctx, a.car, a, { erasable: false }), what).rejects.toMatchObject({
         name: "PolicyError",
         code: "custody_acceptance_invalid",
       });
@@ -335,19 +337,19 @@ describe("the three-step sale", () => {
     expect(directory.logs.get(otherCar)).toHaveLength(1);
 
     // The genuine acceptance still sells.
-    await expect(sellCar(seller.ctx, acceptance, { erasable: false })).resolves.toMatchObject({ era: 1 });
+    await expect(sellCar(seller.ctx, car, acceptance, { erasable: false })).resolves.toMatchObject({ era: 1 });
   });
 
   it("the buyer sells on at once: the next transfer is strictly after the era start; each seller keeps its own grant", async () => {
     const { directory, events, seller, buyer, car } = await sellerAndBuyer();
-    await sellCar(seller.ctx, await accepted(seller, buyer, car), { erasable: false });
+    await sellCar(seller.ctx, car, await accepted(seller, buyer, car), { erasable: false });
     const third = account(THIRD, directory, events, 0x4000);
 
     const start = await startTransfer(buyer.ctx, car);
     expect(start).toEqual({ car, era: 1 });
     const acceptance = await acceptTransfer(third.ctx, start);
     expect(acceptance.era).toBe(2);
-    const sale = await sellCar(buyer.ctx, acceptance, { erasable: false });
+    const sale = await sellCar(buyer.ctx, car, acceptance, { erasable: false });
 
     expect(sale.era).toBe(2);
     // Era 1 started at 12:00:00Z on the same clock: the next one starts a second later.
@@ -371,7 +373,7 @@ describe("the three-step sale", () => {
     expect(second.commitment).toBe(first.commitment);
     expect(second.custodyKey).not.toBe(first.custodyKey); // a new key each time, as moveCar's retry
 
-    await sellCar(seller.ctx, second, { erasable: false });
+    await sellCar(seller.ctx, car, second, { erasable: false });
     expect(await claimCar(buyer.ctx, car)).toMatchObject({ state: "active" });
   });
 });
@@ -387,7 +389,7 @@ describe("the sale refuses", () => {
     await expect(startTransfer(seller.ctx, car)).rejects.toMatchObject({ code: "custody_key_missing" });
     seller.ctx.custody = custody;
 
-    await sellCar(seller.ctx, await accepted(seller, buyer, car), { erasable: false });
+    await sellCar(seller.ctx, car, await accepted(seller, buyer, car), { erasable: false });
     await expect(startTransfer(seller.ctx, car)).rejects.toMatchObject({ code: "car_not_controlled" });
 
     await deleteCar(buyer.ctx, { car, mode: "soft" });
@@ -423,20 +425,55 @@ describe("the sale refuses", () => {
     expect(buyer.orgHost.putRecord).not.toHaveBeenCalled();
   });
 
+  it("sellCar: an acceptance naming another car the seller also controls is refused; nothing read, shared or signed", async () => {
+    const { directory, events, seller, buyer, car } = await sellerAndBuyer();
+    const { did: otherCar } = await addCar(seller.ctx);
+    const acceptance = await accepted(seller, buyer, car); // the buyer accepted `car`
+    events.length = 0;
+    directory.auditLog.mockClear();
+    directory.submit.mockClear();
+    seller.orgHost.createRecord.mockClear();
+    const signs = seller.keys.made.map((k) => k.sign.mock.calls.length);
+
+    await expect(sellCar(seller.ctx, otherCar, acceptance, { erasable: false })).rejects.toMatchObject({
+      name: "UsageError",
+      code: "transfer_car_mismatch",
+    });
+
+    expect(directory.auditLog).not.toHaveBeenCalled();
+    expect(seller.orgHost.createRecord).not.toHaveBeenCalled();
+    expect(directory.submit).not.toHaveBeenCalled();
+    expect(seller.keys.made.map((k) => k.sign.mock.calls.length)).toEqual(signs);
+    expect(events).toEqual([]);
+    expect(await listShares(seller.ctx)).toEqual([]);
+    expect(directory.logs.get(otherCar)).toHaveLength(1);
+    expect(directory.logs.get(car)).toHaveLength(1);
+
+    // The car the acceptance names sells; the other car is untouched.
+    await expect(sellCar(seller.ctx, car, acceptance, { erasable: false })).resolves.toMatchObject({ car, era: 1 });
+    expect(directory.logs.get(otherCar)).toHaveLength(1);
+    expect(await listCars(seller.ctx)).toEqual(
+      expect.arrayContaining([
+        { did: car, finished: true, state: "sold" },
+        { did: otherCar, finished: true, state: "active" },
+      ])
+    );
+  });
+
   it("sellCar: to the seller itself, or a car the seller no longer controls; nothing written", async () => {
     const { directory, seller, buyer, car, events } = await sellerAndBuyer();
     const acceptance = await accepted(seller, buyer, car);
     events.length = 0;
 
-    await expect(sellCar(seller.ctx, { ...acceptance, to: PERSON }, { erasable: false })).rejects.toMatchObject({
+    await expect(sellCar(seller.ctx, car, { ...acceptance, to: PERSON }, { erasable: false })).rejects.toMatchObject({
       name: "UsageError",
       code: "self_transfer",
     });
-    await expect(
-      sellCar(seller.ctx, { ...acceptance, car: "did:web:car" }, { erasable: false })
-    ).rejects.toBeInstanceOf(InvalidDidError);
+    await expect(sellCar(seller.ctx, "did:web:car", acceptance, { erasable: false })).rejects.toBeInstanceOf(
+      InvalidDidError
+    );
     // The buyer (no opening of era 0) cannot sell it.
-    await expect(sellCar(buyer.ctx, { ...acceptance, to: THIRD }, { erasable: false })).rejects.toMatchObject({
+    await expect(sellCar(buyer.ctx, car, { ...acceptance, to: THIRD }, { erasable: false })).rejects.toMatchObject({
       code: "car_not_controlled",
     });
     expect(events).toEqual([]);
@@ -444,10 +481,10 @@ describe("the sale refuses", () => {
     // Sold to a third person first: the buyer's acceptance can no longer apply.
     const third = account(THIRD, directory, events, 0x4000);
     const other = await acceptTransfer(third.ctx, await startTransfer(seller.ctx, car));
-    await sellCar(seller.ctx, other, { erasable: false });
+    await sellCar(seller.ctx, car, other, { erasable: false });
     seller.orgHost.createRecord.mockClear();
     directory.submit.mockClear();
-    await expect(sellCar(seller.ctx, acceptance, { erasable: false })).rejects.toMatchObject({
+    await expect(sellCar(seller.ctx, car, acceptance, { erasable: false })).rejects.toMatchObject({
       code: "car_not_controlled",
     });
     expect(seller.orgHost.createRecord).not.toHaveBeenCalled();
@@ -462,7 +499,7 @@ describe("the sale refuses", () => {
 
     // The seller sold to someone else: era 1 is another's, so this buyer's opening can never open it.
     const third = account(THIRD, directory, events, 0x4000);
-    await sellCar(seller.ctx, await acceptTransfer(third.ctx, await startTransfer(seller.ctx, car)), {
+    await sellCar(seller.ctx, car, await acceptTransfer(third.ctx, await startTransfer(seller.ctx, car)), {
       erasable: false,
     });
     await expect(claimCar(buyer.ctx, car)).rejects.toMatchObject({ name: "UsageError", code: "car_not_controlled" });

@@ -292,19 +292,26 @@ async function withdraw(ctx: CarsContext, uri: string): Promise<void> {
  *
  * Nothing is written before step 2. Call it again after any failure: once the log shows this
  * sale it returns it (with the summary grant step 2 made), signing nothing; before that, a
- * summary grant an earlier call left is reused, never duplicated. The acceptance names the car:
- * check `acceptance.car` is the car the person means to sell. Throws InvalidDidError, PolicyError
- * `prior_era_invalid` (`opts.erasable` not a boolean) or UsageError `self_transfer` (the
- * acceptance is the seller's own) before any request; UsageError `car_unknown` or
- * `car_not_controlled`, DeactivatedError and PolicyError `custody_key_missing` as moveCar does.
+ * summary grant an earlier call left is reused, never duplicated. `car` is the car the person
+ * means to sell: an acceptance naming any other car is UsageError `transfer_car_mismatch`. Throws
+ * that, InvalidDidError, PolicyError `prior_era_invalid` (`opts.erasable` not a boolean) or
+ * UsageError `self_transfer` (the acceptance is the seller's own) before any request; UsageError
+ * `car_unknown` or `car_not_controlled`, DeactivatedError and PolicyError `custody_key_missing` as
+ * moveCar does.
  */
 export async function sellCar(
   ctx: CarsContext,
+  car: string,
   acceptance: TransferAcceptance,
   opts: SellCarOptions
 ): Promise<CarSale> {
-  const { car } = acceptance;
   if (!isCar(car)) throw new InvalidDidError(car);
+  if (acceptance?.car !== car) {
+    throw new UsageError(
+      "transfer_car_mismatch",
+      `the acceptance is for ${JSON.stringify(acceptance?.car)}, not ${car}: ask the buyer to accept this car's code`
+    );
+  }
   if (typeof opts?.erasable !== "boolean") {
     throw new PolicyError(
       "prior_era_invalid",

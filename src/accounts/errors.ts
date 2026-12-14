@@ -445,6 +445,7 @@ export type UsageErrorCode =
   | "self_move"
   | "self_transfer"
   | "transfer_code_invalid"
+  | "transfer_car_mismatch"
   | "transfer_stale"
   | "not_yet"
   | "token_invalid"
