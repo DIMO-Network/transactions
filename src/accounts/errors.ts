@@ -447,6 +447,7 @@ export type UsageErrorCode =
   | "transfer_code_invalid"
   | "transfer_car_mismatch"
   | "transfer_stale"
+  | "buyer_unavailable"
   | "not_yet"
   | "token_invalid"
   | "jkt_invalid"

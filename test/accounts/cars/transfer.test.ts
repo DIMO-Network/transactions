@@ -14,6 +14,7 @@ import {
   encodeTransferStart,
   listCars,
   listShares,
+  revokeShare,
   SALE_SUMMARY_PURPOSE,
   sellCar,
   shareCar,
@@ -24,6 +25,7 @@ import {
 } from "../../../src/accounts/cars/index.js";
 import {
   buildCarMove,
+  buildCarTombstone,
   computeCid,
   controlCommitment,
   type ControlOpening,
@@ -68,6 +70,7 @@ async function sellerAndBuyer() {
 }
 
 type Party = Awaited<ReturnType<typeof sellerAndBuyer>>["seller"];
+type Directory = Awaited<ReturnType<typeof sellerAndBuyer>>["directory"];
 
 /** Steps 1 and 2 as two devices run them: each side reads the other's code. */
 async function accepted(seller: Party, buyer: Party, car: string): Promise<TransferAcceptance> {
@@ -76,6 +79,33 @@ async function accepted(seller: Party, buyer: Party, car: string): Promise<Trans
 }
 
 const openingOf = (p: Party, car: string) => p.orgHost.store.get(VEHICLE_CONTROL)!.get(car)!.record as ControlOpening;
+
+/**
+ * The first sellCar submits and its sale lands, but the answer and the next read are lost
+ * (NetworkError, grant kept). Returns the log from before the sale, as a lagging mirror serves it.
+ */
+async function landedUnseen(
+  s: Awaited<ReturnType<typeof sellerAndBuyer>>,
+  acceptance: TransferAcceptance,
+  erasable = false
+) {
+  const realSubmit = s.directory.submit.getMockImplementation()!;
+  const realAudit = s.directory.auditLog.getMockImplementation()!;
+  const stale = await realAudit(s.car);
+  let down = false;
+  s.directory.submit.mockImplementationOnce(async (did: string, op: Operation) => {
+    await realSubmit(did, op);
+    down = true;
+    throw new NetworkError("directory", new TypeError("connection reset"));
+  });
+  s.directory.auditLog.mockImplementation(async (did: string) => {
+    if (down) throw new NetworkError("directory", new TypeError("connection reset"));
+    return realAudit(did);
+  });
+  await expect(sellCar(s.seller.ctx, s.car, acceptance, { erasable })).rejects.toBeInstanceOf(NetworkError);
+  down = false;
+  return stale;
+}
 
 describe("the three-step sale", () => {
   it("sale protected: buyer active, seller sold, summary grant covers the seller era", async () => {
@@ -117,6 +147,7 @@ describe("the three-step sale", () => {
       car,
       era: 1,
       summaryGrant: expect.stringMatching(/^at:\/\/.+\/network\.dimo\.delegation\//),
+      priorEra: "protected",
     });
     expect(events).toEqual(["create network.dimo.delegation", "submit car"]);
 
@@ -168,7 +199,7 @@ describe("the three-step sale", () => {
     const { directory, seller, buyer, car } = await sellerAndBuyer();
     const acceptance = await accepted(seller, buyer, car);
 
-    await sellCar(seller.ctx, car, acceptance, { erasable: true });
+    expect(await sellCar(seller.ctx, car, acceptance, { erasable: true })).toMatchObject({ priorEra: "erasable" });
 
     expect(directory.logs.get(car)!.at(-1)).toMatchObject({
       type: "dimo_transfer",
@@ -196,17 +227,35 @@ describe("the three-step sale", () => {
 
   it.each([
     [
-      "a stale effectiveAt (400)",
-      () => new DirectoryRejectedError("effectiveAt must be within 5m0s of the directory clock", 400),
+      "a stale effectiveAt (400, after prev: the directory's clock is 10 minutes ahead)",
+      (d: Directory) => {
+        d.state.now = () => new Date(NOW.getTime() + 10 * 60_000);
+      },
     ],
-  ])("refused submit revokes the summary grant: %s", async (_, refusal) => {
+    [
+      "a signature it refuses (400, after prev)",
+      (d: Directory) => {
+        d.submit.mockRejectedValueOnce(
+          new DirectoryRejectedError("invalid signature: no rotation key verifies it", 400)
+        );
+      },
+    ],
+    [
+      "a full log (422, after prev and the signature)",
+      (d: Directory) => {
+        d.submit.mockRejectedValueOnce(
+          new DirectoryRejectedError("operation log is full: a DID holds at most 100 operations", 422)
+        );
+      },
+    ],
+  ])("refused submit revokes the summary grant: %s", async (_, refuse) => {
     const { directory, events, seller, buyer, car } = await sellerAndBuyer();
     const acceptance = await accepted(seller, buyer, car);
     events.length = 0;
-    const err = refusal();
-    directory.submit.mockRejectedValueOnce(err);
+    refuse(directory);
 
-    await expect(sellCar(seller.ctx, car, acceptance, { erasable: false })).rejects.toBe(err);
+    const err = await sellCar(seller.ctx, car, acceptance, { erasable: false }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(DirectoryRejectedError);
 
     // The grant was made, then revoked; the car did not change hands.
     expect(DELEGATION_EVENTS(events)).toEqual(["create network.dimo.delegation", "delete network.dimo.delegation"]);
@@ -217,9 +266,76 @@ describe("the three-step sale", () => {
     await expect(claimCar(buyer.ctx, car)).rejects.toMatchObject({ name: "UsageError", code: "not_yet" });
 
     // The same acceptance sells on the next try, with one fresh grant.
+    directory.state.now = () => NOW;
     const sale = await sellCar(seller.ctx, car, acceptance, { erasable: false });
     expect((await listShares(seller.ctx)).map((g) => g.uri)).toEqual([sale.summaryGrant]);
     expect(await claimCar(buyer.ctx, car)).toMatchObject({ state: "active" });
+  });
+
+  it.each([
+    ["a proxy's timeout (408)", new DirectoryRejectedError("directory returned HTTP 408", 408)],
+    ["a client closed request (499)", new DirectoryRejectedError("directory returned HTTP 499", 499)],
+    ["an auth refusal at the edge (403)", new DirectoryRejectedError("directory returned HTTP 403", 403)],
+    ["a 400 without the directory's body", new DirectoryRejectedError("directory returned HTTP 400", 400)],
+    [
+      "a 400 the directory answers before prev (the operation's form)",
+      new DirectoryRejectedError("invalid update operation: effectiveAt is not RFC 3339", 400),
+    ],
+  ])("a refusal that does not prove the sale missed keeps the summary grant: %s", async (_, refusal) => {
+    const { directory, seller, buyer, car } = await sellerAndBuyer();
+    const acceptance = await accepted(seller, buyer, car);
+    directory.submit.mockRejectedValueOnce(refusal);
+
+    await expect(sellCar(seller.ctx, car, acceptance, { erasable: false })).rejects.toBe(refusal);
+    const kept = await listShares(seller.ctx);
+    expect(kept).toHaveLength(1);
+
+    // A retry reuses it.
+    expect((await sellCar(seller.ctx, car, acceptance, { erasable: false })).summaryGrant).toBe(kept[0]!.uri);
+  });
+
+  it("the deactivated 400 (checked before prev) on a lagging read never revokes a landed sale's grant", async () => {
+    // The sale landed unseen, then the buyer deleted the car. The seller's retry reads a lagging
+    // log twice: its transfer gets the deactivated 400, which says nothing about prev.
+    const s = await sellerAndBuyer();
+    const acceptance = await accepted(s.seller, s.buyer, s.car);
+    const stale = await landedUnseen(s, acceptance);
+    const kept = await listShares(s.seller.ctx);
+    await deleteCar(s.buyer.ctx, { car: s.car, mode: "soft" });
+    s.seller.ctx.now = () => new Date(NOW.getTime() + 5000);
+    s.directory.auditLog.mockImplementationOnce(async () => stale).mockImplementationOnce(async () => stale);
+
+    const err = await sellCar(s.seller.ctx, s.car, acceptance, { erasable: false }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(DirectoryRejectedError);
+    expect((err as Error).message).toBe("invalid transition: DID has been deactivated");
+    expect(await listShares(s.seller.ctx)).toEqual(kept);
+
+    // Once the reads catch up, the sale is there, with its grant.
+    expect(await sellCar(s.seller.ctx, s.car, acceptance, { erasable: false })).toEqual({
+      car: s.car,
+      era: 1,
+      summaryGrant: kept[0]!.uri,
+      priorEra: "protected",
+    });
+  });
+
+  it("the deactivated 400 whose re-read ends in the tombstone revokes: that log is final and shows no sale", async () => {
+    const { directory, events, seller, buyer, car } = await sellerAndBuyer();
+    const acceptance = await accepted(seller, buyer, car);
+    // The seller's other device deletes the car between the grant and the submit.
+    const key = seller.keys.made[0]!;
+    const realSubmit = directory.submit.getMockImplementation()!;
+    directory.submit.mockImplementationOnce(async (did: string, op: Operation) => {
+      const t = buildCarTombstone(op.prev!, NOW, "soft");
+      await realSubmit(did, { ...t, sig: await key.sign(encodeSigningPayload(t)) });
+      return realSubmit(did, op);
+    });
+    events.length = 0;
+
+    const err = await sellCar(seller.ctx, car, acceptance, { erasable: false }).catch((e: unknown) => e);
+    expect((err as Error).message).toBe("invalid transition: DID has been deactivated");
+    expect(DELEGATION_EVENTS(events)).toEqual(["create network.dimo.delegation", "delete network.dimo.delegation"]);
+    expect(await listShares(seller.ctx)).toEqual([]);
   });
 
   it("refused submit revokes the summary grant: the head moved (409) past the head the transfer was signed against", async () => {
@@ -253,29 +369,6 @@ describe("the three-step sale", () => {
     await expect(claimCar(buyer.ctx, car)).rejects.toMatchObject({ code: "not_yet" });
   });
 
-  /**
-   * The first sellCar submits and its sale lands, but the answer and the next read are lost
-   * (NetworkError, grant kept). Returns the log from before the sale, as a lagging mirror serves it.
-   */
-  async function landedUnseen(s: Awaited<ReturnType<typeof sellerAndBuyer>>, acceptance: TransferAcceptance) {
-    const realSubmit = s.directory.submit.getMockImplementation()!;
-    const realAudit = s.directory.auditLog.getMockImplementation()!;
-    const stale = await realAudit(s.car);
-    let down = false;
-    s.directory.submit.mockImplementationOnce(async (did: string, op: Operation) => {
-      await realSubmit(did, op);
-      down = true;
-      throw new NetworkError("directory", new TypeError("connection reset"));
-    });
-    s.directory.auditLog.mockImplementation(async (did: string) => {
-      if (down) throw new NetworkError("directory", new TypeError("connection reset"));
-      return realAudit(did);
-    });
-    await expect(sellCar(s.seller.ctx, s.car, acceptance, { erasable: false })).rejects.toBeInstanceOf(NetworkError);
-    down = false;
-    return stale;
-  }
-
   it("a retry whose first log read lags keeps the landed sale's grant: the 409's re-read shows the sale", async () => {
     // The review's reproduction: the retry signed a second transfer against the stale head, the
     // directory answered 409, and the landed sale's grant was revoked for good.
@@ -292,6 +385,7 @@ describe("the three-step sale", () => {
       car: s.car,
       era: 1,
       summaryGrant: kept[0]!.uri,
+      priorEra: "protected",
     });
     expect((await listShares(s.seller.ctx)).map((g) => g.uri)).toEqual([kept[0]!.uri]);
     expect(s.directory.logs.get(s.car)!.filter((op) => op.type === "dimo_transfer")).toHaveLength(1);
@@ -315,8 +409,89 @@ describe("the three-step sale", () => {
       car: s.car,
       era: 1,
       summaryGrant: kept[0]!.uri,
+      priorEra: "protected",
     });
     expect(await claimCar(s.buyer.ctx, s.car)).toMatchObject({ state: "active" });
+  });
+
+  it("a re-run with the other choice returns the choice that landed (priorEra), never the one it asked for", async () => {
+    // The review's reproduction: "Yes" landed but its answer was lost; the seller went back and chose "No".
+    const s = await sellerAndBuyer();
+    const acceptance = await accepted(s.seller, s.buyer, s.car);
+    await landedUnseen(s, acceptance, true);
+    const kept = await listShares(s.seller.ctx);
+    s.directory.submit.mockClear();
+
+    expect(await sellCar(s.seller.ctx, s.car, acceptance, { erasable: false })).toEqual({
+      car: s.car,
+      era: 1,
+      summaryGrant: kept[0]!.uri,
+      priorEra: "erasable",
+    });
+    expect(s.directory.submit).not.toHaveBeenCalled();
+    expect(s.directory.logs.get(s.car)!.at(-1)!.services).toEqual({
+      dimo_prior_era: { type: "DimoPriorEraMode", endpoint: "erasable" },
+    });
+  });
+
+  it("the same after a lagging first read: the 409's re-read finds the landed sale and reports its choice", async () => {
+    const s = await sellerAndBuyer();
+    const acceptance = await accepted(s.seller, s.buyer, s.car);
+    const stale = await landedUnseen(s, acceptance, true);
+    s.seller.ctx.now = () => new Date(NOW.getTime() + 5000);
+    s.directory.auditLog.mockImplementationOnce(async () => stale);
+
+    expect(await sellCar(s.seller.ctx, s.car, acceptance, { erasable: false })).toMatchObject({
+      era: 1,
+      priorEra: "erasable",
+    });
+    expect(s.directory.logs.get(s.car)!.filter((op) => op.type === "dimo_transfer")).toHaveLength(1);
+  });
+
+  it("a second acceptance from the same buyer (same opening, a new custody key) is the landed sale", async () => {
+    const s = await sellerAndBuyer();
+    const first = await accepted(s.seller, s.buyer, s.car);
+    const second = await accepted(s.seller, s.buyer, s.car);
+    expect(second.custodyKey).not.toBe(first.custodyKey);
+    const sale = await sellCar(s.seller.ctx, s.car, first, { erasable: false });
+    s.directory.submit.mockClear();
+
+    // A fresh read: the seller holding the second code is told the sale is done.
+    expect(await sellCar(s.seller.ctx, s.car, second, { erasable: false })).toEqual(sale);
+    expect(s.directory.submit).not.toHaveBeenCalled();
+    expect((await listShares(s.seller.ctx)).map((g) => g.uri)).toEqual([sale.summaryGrant]);
+  });
+
+  it("a second acceptance after a lagging read: the 409 never revokes the landed sale's grant", async () => {
+    const s = await sellerAndBuyer();
+    const first = await accepted(s.seller, s.buyer, s.car);
+    const second = await accepted(s.seller, s.buyer, s.car);
+    const stale = await landedUnseen(s, first);
+    const kept = await listShares(s.seller.ctx);
+    s.seller.ctx.now = () => new Date(NOW.getTime() + 5000);
+    s.directory.auditLog.mockImplementationOnce(async () => stale);
+
+    expect(await sellCar(s.seller.ctx, s.car, second, { erasable: false })).toEqual({
+      car: s.car,
+      era: 1,
+      summaryGrant: kept[0]!.uri,
+      priorEra: "protected",
+    });
+    expect(await listShares(s.seller.ctx)).toEqual(kept);
+  });
+
+  it("a landed sale whose summary grant is gone returns the sale with summaryGrant null", async () => {
+    const { seller, buyer, car } = await sellerAndBuyer();
+    const acceptance = await accepted(seller, buyer, car);
+    const sale = await sellCar(seller.ctx, car, acceptance, { erasable: false });
+    await revokeShare(seller.ctx, sale.summaryGrant!);
+
+    expect(await sellCar(seller.ctx, car, acceptance, { erasable: false })).toEqual({
+      car,
+      era: 1,
+      summaryGrant: null,
+      priorEra: "protected",
+    });
   });
 
   it("effectiveAt is read after the grant: a clock that moves on during a slow grant does not leave it stale", async () => {
@@ -397,6 +572,7 @@ describe("the three-step sale", () => {
       car,
       era: 1,
       summaryGrant: kept[0]!.uri,
+      priorEra: "erasable",
     });
     expect(directory.submit).not.toHaveBeenCalled();
     expect(seller.keys.made[0]!.sign.mock.calls.length).toBe(signs);
@@ -617,6 +793,43 @@ describe("the sale refuses", () => {
     expect(directory.submit).not.toHaveBeenCalled();
   });
 
+  it("sellCar: a buyer the directory does not know, or holds deactivated, is buyer_unavailable; nothing granted or signed", async () => {
+    const { directory, events, seller, buyer, car } = await sellerAndBuyer();
+    const acceptance = await accepted(seller, buyer, car);
+    events.length = 0;
+    const signs = seller.keys.made[0]!.sign.mock.calls.length;
+
+    // The buyer accepted, then deleted their account: the directory answers 410.
+    directory.resolve.mockRejectedValueOnce(new DeactivatedError(BUYER));
+    await expect(sellCar(seller.ctx, car, acceptance, { erasable: false })).rejects.toMatchObject({
+      name: "UsageError",
+      code: "buyer_unavailable",
+    });
+    // A DID the directory does not hold (404).
+    directory.people.delete(BUYER);
+    await expect(sellCar(seller.ctx, car, acceptance, { erasable: false })).rejects.toMatchObject({
+      name: "UsageError",
+      code: "buyer_unavailable",
+    });
+    expect(directory.resolve).toHaveBeenCalledWith(BUYER);
+    expect(events).toEqual([]);
+    expect(seller.keys.made[0]!.sign.mock.calls.length).toBe(signs);
+    expect(directory.logs.get(car)).toHaveLength(1);
+
+    // Another failure of the read is not a refusal: it propagates as it is.
+    directory.resolve.mockRejectedValueOnce(new NetworkError("directory", new TypeError("reset")));
+    await expect(sellCar(seller.ctx, car, acceptance, { erasable: false })).rejects.toBeInstanceOf(NetworkError);
+    expect(events).toEqual([]);
+  });
+
+  it("sellCar: a sale that landed is returned even when the buyer is gone since", async () => {
+    const s = await sellerAndBuyer();
+    const acceptance = await accepted(s.seller, s.buyer, s.car);
+    await landedUnseen(s, acceptance);
+    s.directory.people.delete(BUYER);
+    expect(await sellCar(s.seller.ctx, s.car, acceptance, { erasable: false })).toMatchObject({ era: 1 });
+  });
+
   it("claimCar: not_yet until the sale lands, then final when it never can", async () => {
     const { directory, events, seller, buyer, car } = await sellerAndBuyer();
     await expect(claimCar(buyer.ctx, car)).rejects.toMatchObject({ code: "car_unknown" });
@@ -730,7 +943,10 @@ describe("leftover summary grants (sale attempts that did not land)", () => {
   it("a refused submit whose grant cannot be revoked says so: SummaryGrantNotRevokedError, the refusal its cause", async () => {
     const { directory, seller, buyer, car } = await sellerAndBuyer();
     const acceptance = await accepted(seller, buyer, car);
-    const refusal = new DirectoryRejectedError("effectiveAt must be within 5m0s of the directory clock", 400);
+    const refusal = new DirectoryRejectedError(
+      "invalid transition: effectiveAt must be within 5m0s of the directory clock",
+      400
+    );
     const revokeFailure = new Error("org host down");
     directory.submit.mockRejectedValueOnce(refusal);
     seller.orgHost.deleteRecord.mockRejectedValueOnce(revokeFailure);

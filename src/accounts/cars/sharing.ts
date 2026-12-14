@@ -9,6 +9,12 @@ import type { CarsContext } from "./index.js";
 /** The collection of a person's grants. */
 export const DELEGATION = "network.dimo.delegation";
 
+/**
+ * The purpose of the summary grant sellCar makes. moveCar leaves grants with it where they are:
+ * a sale's grant belongs to that sale, never to the account that controls the car now.
+ */
+export const SALE_SUMMARY_PURPOSE = "sale-summary";
+
 export type ShareCarArgs = {
   vehicle: string;
   to: string;

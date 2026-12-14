@@ -11,6 +11,7 @@ import {
   encodeSigningPayload,
   type Operation,
   PolicyError,
+  type PriorEraMode,
   type UnsignedOperation,
   verifyControlOpening,
   verifyCustodyAcceptance,
@@ -24,11 +25,13 @@ import {
   InvalidDidError,
   UsageError,
 } from "../errors.js";
-import { custodyChangeAt, erasOf, logState } from "./car-log.js";
+import { custodyChangeAt, erasOf, logState, priorEraMode } from "./car-log.js";
 import { type CarEntry, readOpening, VEHICLE_CONTROL } from "./cars.js";
 import type { CarsContext } from "./index.js";
 import { acceptCustody, clock, controlledHead, openingIn, openingToUse, sameSet } from "./move.js";
-import { listShares, revokeShare, shareCar } from "./sharing.js";
+import { listShares, revokeShare, SALE_SUMMARY_PURPOSE, shareCar } from "./sharing.js";
+
+export { SALE_SUMMARY_PURPOSE };
 
 /** The seller's first step: the car and its current era, the one the sale closes. */
 export type TransferStart = { car: string; era: number };
@@ -51,9 +54,13 @@ export type TransferAcceptance = {
 /**
  * A finished sale. `era` is the era it opened, the buyer's first; `summaryGrant` is the URI of the
  * seller's `summary:read` grant to the buyer: the buyer exchanges it (with this URI) for a summary
- * of the seller's eras.
+ * of the seller's eras. It is null only when sellCar found the sale already landed (a re-run after
+ * a lost answer) and the seller's grant to the buyer is gone since (revoked). `priorEra` is the
+ * seller's choice the landed transfer records (its prior-era marker; none reads as protected),
+ * which can differ from the `erasable` this call was given when an earlier call's sale landed:
+ * compare them, and show the person the choice that landed.
  */
-export type CarSale = { car: string; era: number; summaryGrant: string };
+export type CarSale = { car: string; era: number; summaryGrant: string | null; priorEra: PriorEraMode };
 
 export type SellCarOptions = {
   /**
@@ -89,9 +96,6 @@ export class SummaryGrantNotRevokedError extends AccountSdkError {
     this.revokeError = revokeError;
   }
 }
-
-/** The purpose of the summary grant sellCar makes. */
-export const SALE_SUMMARY_PURPOSE = "sale-summary";
 
 const CODE_VERSION = 1;
 /** Far above any real code (an acceptance is about 500 characters), so a hostile one is refused unread. */
@@ -302,26 +306,25 @@ async function revokeLeftovers(
 }
 
 /**
- * Whether the sale to `a` already landed and closed the era the seller's opening opened: the log
- * holds a dimo_transfer to `a`'s commitment and custody key, and the era before `a.era` is the one
- * `opening` opens.
+ * The landed transfer of the sale to `a`'s opening, when it already closed the era the seller's
+ * opening opened: the log holds a dimo_transfer to `a`'s commitment, and the era before `a.era` is
+ * the one `opening` opens. Matched on the commitment alone, never the custody key: a buyer who
+ * accepts again keeps the opening (so the commitment) and makes a new key, and any of their
+ * acceptances names the same sale.
  */
-function soldTo(log: readonly AuditEntry[], opening: ControlOpening, a: TransferAcceptance): boolean {
+function landedSale(log: readonly AuditEntry[], opening: ControlOpening, a: TransferAcceptance): Operation | undefined {
   const eras = erasOf(log);
   const closed = eras[a.era - 1];
-  return (
-    closed !== undefined &&
-    eras[a.era] !== undefined &&
-    opening.era === closed.number &&
-    verifyControlOpening(closed.commitment, opening) &&
-    log.some(
-      ({ operation: op }) =>
-        op.type === "dimo_transfer" &&
-        op.controlCommitment === a.commitment &&
-        op.rotationKeys.length === 1 &&
-        op.rotationKeys[0] === a.custodyKey
-    )
-  );
+  if (
+    closed === undefined ||
+    eras[a.era] === undefined ||
+    opening.era !== closed.number ||
+    !verifyControlOpening(closed.commitment, opening)
+  ) {
+    return undefined;
+  }
+  return log.find(({ operation: op }) => op.type === "dimo_transfer" && op.controlCommitment === a.commitment)
+    ?.operation;
 }
 
 /**
@@ -340,17 +343,53 @@ async function withdraw(ctx: CarsContext, uri: string, err: unknown): Promise<ne
 }
 
 /**
- * Submits the signed transfer. A failure re-reads the verified log once:
- * - When it shows this sale (this transfer, or an earlier call's of the same acceptance: a lost
- *   answer), the sale counts.
- * - The summary grant is revoked (withdraw) only for a refusal that cannot come from a lagging
- *   read: a DirectoryRejectedError (the directory checks prev before it judges the operation, so
- *   the transfer was signed against its head), or a HeadMovedError whose re-read log has moved
- *   past the head the transfer was signed against (another operation took the car's log on).
+ * did-directory's refusals from the checks that follow prev (internal/handlers/validate.go
+ * checkUpdate): a 400 for the signature ("invalid signature: ...") or a transition rule ("invalid
+ * transition: ...", such as a stale effectiveAt), and the 422 for a full log. Its 400s before prev
+ * (a deactivated head, the operation's form or markers), and any status a proxy can answer, say
+ * nothing about the head.
+ */
+const AFTER_PREV_400 = /^invalid (signature|transition): /;
+const LOG_FULL_422 = /^operation log is full/;
+/** did-directory's 400 for a deactivated head, checked before prev. */
+const DEACTIVATED_400 = "invalid transition: DID has been deactivated";
+
+/**
+ * Whether the refusal `err` of the transfer `signed` proves the sale did not land, given `log`, a
+ * re-read that does not show it:
+ * - a refusal from a check after prev (AFTER_PREV_400, LOG_FULL_422): prev matched, so the head was
+ *   the one the transfer was signed against, which no sale follows;
+ * - the deactivated 400 only when `log` ends in the tombstone: nothing follows a tombstone, so that
+ *   log is final, not a lagging read (a lagging one could hide a sale that landed before it);
+ * - a HeadMovedError whose `log` has moved past the head the transfer was signed against: another
+ *   operation took the car's log on (one that still ends at that head is a lagging read).
+ */
+function refusalProvesNoSale(err: unknown, log: readonly AuditEntry[], signed: Operation): boolean {
+  if (err instanceof HeadMovedError) {
+    const signedAgainst = log.findIndex((e) => e.cid === signed.prev);
+    return signedAgainst >= 0 && signedAgainst < log.length - 1;
+  }
+  if (!(err instanceof DirectoryRejectedError)) return false;
+  if (err.status === 400 && err.message === DEACTIVATED_400) return log.at(-1)?.operation.type === "plc_tombstone";
+  return (
+    (err.status === 400 && AFTER_PREV_400.test(err.message)) || (err.status === 422 && LOG_FULL_422.test(err.message))
+  );
+}
+
+/**
+ * Submits the signed transfer and returns the transfer that landed: `signed`, or an earlier
+ * call's of the same opening. A failure re-reads the verified log once:
+ * - When it shows this sale (this transfer, or an earlier call's to the same opening: a lost
+ *   answer), the sale counts, and that transfer is returned.
+ * - The summary grant is revoked (withdraw) only for a refusal that proves the sale did not land
+ *   (refusalProvesNoSale): the directory's 400s that follow the prev check, its 422 for a full log,
+ *   its deactivated 400 when the re-read ends in the tombstone, or a HeadMovedError whose re-read
+ *   has moved past the head the transfer was signed against.
  * - Otherwise the error is rethrown and the grant kept, since the sale may have landed: an unknown
- *   outcome (a network error, a 5xx), a re-read that fails, or a HeadMovedError whose re-read
- *   still ends at (or before) that head, which means a lagging read (the directory saw the head
- *   move, so a log that has not is stale).
+ *   outcome (a network error, a 5xx, another status), a re-read that fails, a refusal the
+ *   directory answers before prev, or a HeadMovedError whose re-read still ends at (or before)
+ *   that head, which means a lagging read (the directory saw the head move, so a log that has not
+ *   is stale).
  */
 async function submitSale(
   ctx: CarsContext,
@@ -359,10 +398,10 @@ async function submitSale(
   opening: ControlOpening,
   acceptance: TransferAcceptance,
   summaryGrant: string
-): Promise<void> {
+): Promise<Operation> {
   try {
     await ctx.directory.submit(car, signed);
-    return;
+    return signed;
   } catch (err) {
     let log: AuditEntry[];
     try {
@@ -370,13 +409,31 @@ async function submitSale(
     } catch {
       throw err;
     }
-    if (soldTo(log, opening, acceptance)) return;
-    const signedAgainst = log.findIndex((e) => e.cid === signed.prev);
-    const movedPast = signedAgainst >= 0 && signedAgainst < log.length - 1;
-    if (err instanceof DirectoryRejectedError || (err instanceof HeadMovedError && movedPast)) {
-      return withdraw(ctx, summaryGrant, err);
-    }
+    const landed = landedSale(log, opening, acceptance);
+    if (landed) return landed;
+    if (refusalProvesNoSale(err, log, signed)) return withdraw(ctx, summaryGrant, err);
     throw err;
+  }
+}
+
+/**
+ * Refuses a buyer the directory does not hold, or holds deactivated (dimocli's resolveController):
+ * UsageError `buyer_unavailable`. A car sold to one would land under a custody key in a deleted
+ * account, with nobody left to open it. Any other failure of the read propagates.
+ */
+async function checkBuyer(ctx: CarsContext, buyer: string): Promise<void> {
+  let doc;
+  try {
+    doc = await ctx.directory.resolve(buyer);
+  } catch (err) {
+    if (!(err instanceof DeactivatedError)) throw err;
+    throw new UsageError(
+      "buyer_unavailable",
+      `the buyer ${buyer} is deactivated in the directory: it cannot take a car`
+    );
+  }
+  if (doc === null) {
+    throw new UsageError("buyer_unavailable", `the buyer ${buyer} is not in the directory: it cannot take a car`);
   }
 }
 
@@ -386,7 +443,9 @@ async function submitSale(
  * 1. Reads the seller's opening and the car's verified log and checks the seller controls the car
  *    (as startTransfer), then verifies `acceptance`: custody acceptance v2, kind "transfer", of
  *    exactly this car, buyer, commitment and the era the sale opens (the current one plus one) by
- *    `acceptance.custodyKey`; anything else is PolicyError `custody_acceptance_invalid`.
+ *    `acceptance.custodyKey`; anything else is PolicyError `custody_acceptance_invalid`. Then it
+ *    resolves the buyer's DID: one the directory does not hold, or holds deactivated, is
+ *    UsageError `buyer_unavailable` (as dimocli refuses such a `--to`).
  * 2. Revokes the leftovers of earlier attempts of this era to anyone but this buyer
  *    (revokeLeftovers; a failed revoke throws its error, before any grant or signature), then
  *    grants the buyer `summary:read` on the car (purpose SALE_SUMMARY_PURPOSE, open-ended) while
@@ -398,21 +457,26 @@ async function submitSale(
  *    from custodyChangeAt (the seller's clock plus `clockOffsetMs`, read after step 2, strictly
  *    after the era start). Its other checks run before step 2.
  * 4. Submits it. On a failure it re-reads the log once: a log that shows this sale (a lost
- *    answer, or an earlier call's transfer of the same acceptance) counts as sold.
- * 5. When the directory refuses it (DirectoryRejectedError: a stale effectiveAt, or another 400;
- *    HeadMovedError when the re-read log has moved past the head the transfer was signed
- *    against), or signing fails, the summary grant is revoked and the error is rethrown as is;
- *    when that revoke fails too, SummaryGrantNotRevokedError is thrown (the error as its cause;
- *    the grant stays until the next startTransfer or sellCar). When the outcome is unknown (a
- *    network error, a 5xx, a re-read that fails, or a HeadMovedError whose re-read still ends at
- *    that head: a lagging read), the grant is kept, since the sale may have landed; call again.
+ *    answer, or an earlier call's transfer to the same opening) counts as sold.
+ * 5. When a refusal proves the sale did not land (the directory's 400s that follow its prev check,
+ *    such as a stale effectiveAt or a signature; its 422 for a full log; its deactivated 400 when
+ *    the re-read ends in the tombstone; a HeadMovedError when the re-read log has moved past the
+ *    head the transfer was signed against), or signing fails, the summary grant is revoked and the
+ *    error is rethrown as is; when that revoke fails too, SummaryGrantNotRevokedError is thrown
+ *    (the error as its cause; the grant stays until the next startTransfer or sellCar). Otherwise
+ *    the outcome is unknown (a network error, a 5xx or any other status, a re-read that fails, a
+ *    400 the directory answers before prev, or a HeadMovedError whose re-read still ends at that
+ *    head: a lagging read): the grant is kept, since the sale may have landed; call again.
  *
  * Nothing is written before step 2. Call it again after any failure: once the log shows this
- * sale it returns it (with the summary grant step 2 made), signing nothing; before that, a
- * summary grant to this buyer an earlier call of this era left is reused, never duplicated. `car` is the car the person
- * means to sell: an acceptance naming any other car is UsageError `transfer_car_mismatch`. Throws
- * that, InvalidDidError, PolicyError `prior_era_invalid` (`opts.erasable` not a boolean) or
- * UsageError `self_transfer` (the acceptance is the seller's own) before any request; UsageError
+ * sale (a transfer to the acceptance's commitment, so any acceptance of the same buyer's opening)
+ * it returns it, signing nothing and resolving nothing, with the summary grant step 2 made (null
+ * when it is gone since) and the `priorEra` the landed transfer records, which may be another
+ * choice than this call's `opts.erasable` (CarSale). Before that, a summary grant to this buyer an
+ * earlier call of this era left is reused, never duplicated. `car` is the car the person means to
+ * sell: an acceptance naming any other car is UsageError `transfer_car_mismatch`. Throws that,
+ * InvalidDidError, PolicyError `prior_era_invalid` (`opts.erasable` not a boolean) or UsageError
+ * `self_transfer` (the acceptance is the seller's own) before any request; UsageError
  * `car_unknown` or `car_not_controlled`, DeactivatedError and PolicyError `custody_key_missing` as
  * moveCar does.
  */
@@ -444,17 +508,12 @@ export async function sellCar(
 
   const opening = await readOpening(ctx, car);
   const log = await ctx.directory.auditLog(car);
-  if (soldTo(log, opening, acceptance)) {
-    // An earlier call's sale landed (it stopped after its submit): return it.
+  const landed = landedSale(log, opening, acceptance);
+  if (landed) {
+    // An earlier call's sale landed (it stopped after its submit): return it, as it landed.
     const closed = erasOf(log)[acceptance.era - 1]!;
-    const summaryGrant = summaryGrantTo(await summaryGrants(ctx, car), acceptance.to, closed.start);
-    if (summaryGrant === undefined) {
-      throw new UsageError(
-        "car_not_controlled",
-        `${car} is sold to ${acceptance.to}, but no summary grant to them is left`
-      );
-    }
-    return { car, era: acceptance.era, summaryGrant };
+    const summaryGrant = summaryGrantTo(await summaryGrants(ctx, car), acceptance.to, closed.start) ?? null;
+    return { car, era: acceptance.era, summaryGrant, priorEra: priorEraMode(landed) };
   }
   const { head, current, key } = await controlledHead(ctx, car, opening, log);
   const accepted: CustodyAcceptanceFields = {
@@ -485,6 +544,7 @@ export async function sellCar(
       priorEra: opts.erasable ? "erasable" : "protected",
     });
   transfer(); // its checks (the buyer's key and commitment) before anything is written
+  await checkBuyer(ctx, acceptance.to);
 
   const grants = await summaryGrants(ctx, car);
   await revokeLeftovers(ctx, grants, current.start, acceptance.to);
@@ -507,8 +567,8 @@ export async function sellCar(
   } catch (err) {
     return withdraw(ctx, summaryGrant, err);
   }
-  await submitSale(ctx, car, signed, opening, acceptance, summaryGrant);
-  return { car, era: accepted.era, summaryGrant };
+  const sold = await submitSale(ctx, car, signed, opening, acceptance, summaryGrant);
+  return { car, era: accepted.era, summaryGrant, priorEra: priorEraMode(sold) };
 }
 
 /**
