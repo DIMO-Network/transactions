@@ -111,8 +111,8 @@ export async function acceptCustody(custody: Signer, f: CustodyAcceptanceFields)
   return proof;
 }
 
-/** Submits a signed dimo_move or dimo_transfer; a lost answer counts once the verified head is this operation. */
-export async function submitCustodyChange(ctx: CarsContext, car: string, signed: Operation): Promise<void> {
+/** Submits a signed dimo_move; a lost answer counts once the verified head is this operation. */
+async function submitCustodyChange(ctx: CarsContext, car: string, signed: Operation): Promise<void> {
   try {
     await ctx.directory.submit(car, signed);
   } catch (err) {

@@ -11,6 +11,7 @@ import {
   encodeSigningPayload,
   type Operation,
   PolicyError,
+  type UnsignedOperation,
   verifyControlOpening,
   verifyCustodyAcceptance,
 } from "../core/index.js";
@@ -26,7 +27,7 @@ import {
 import { custodyChangeAt, erasOf, logState } from "./car-log.js";
 import { type CarEntry, readOpening, VEHICLE_CONTROL } from "./cars.js";
 import type { CarsContext } from "./index.js";
-import { acceptCustody, clock, controlledHead, openingIn, openingToUse, sameSet, submitCustodyChange } from "./move.js";
+import { acceptCustody, clock, controlledHead, openingIn, openingToUse, sameSet } from "./move.js";
 import { listShares, revokeShare, shareCar } from "./sharing.js";
 
 /** The seller's first step: the car and its current era, the one the sale closes. */
@@ -339,6 +340,47 @@ async function withdraw(ctx: CarsContext, uri: string, err: unknown): Promise<ne
 }
 
 /**
+ * Submits the signed transfer. A failure re-reads the verified log once:
+ * - When it shows this sale (this transfer, or an earlier call's of the same acceptance: a lost
+ *   answer), the sale counts.
+ * - The summary grant is revoked (withdraw) only for a refusal that cannot come from a lagging
+ *   read: a DirectoryRejectedError (the directory checks prev before it judges the operation, so
+ *   the transfer was signed against its head), or a HeadMovedError whose re-read log has moved
+ *   past the head the transfer was signed against (another operation took the car's log on).
+ * - Otherwise the error is rethrown and the grant kept, since the sale may have landed: an unknown
+ *   outcome (a network error, a 5xx), a re-read that fails, or a HeadMovedError whose re-read
+ *   still ends at (or before) that head, which means a lagging read (the directory saw the head
+ *   move, so a log that has not is stale).
+ */
+async function submitSale(
+  ctx: CarsContext,
+  car: string,
+  signed: Operation,
+  opening: ControlOpening,
+  acceptance: TransferAcceptance,
+  summaryGrant: string
+): Promise<void> {
+  try {
+    await ctx.directory.submit(car, signed);
+    return;
+  } catch (err) {
+    let log: AuditEntry[];
+    try {
+      log = await ctx.directory.auditLog(car);
+    } catch {
+      throw err;
+    }
+    if (soldTo(log, opening, acceptance)) return;
+    const signedAgainst = log.findIndex((e) => e.cid === signed.prev);
+    const movedPast = signedAgainst >= 0 && signedAgainst < log.length - 1;
+    if (err instanceof DirectoryRejectedError || (err instanceof HeadMovedError && movedPast)) {
+      return withdraw(ctx, summaryGrant, err);
+    }
+    throw err;
+  }
+}
+
+/**
  * The sale's third step, the seller's (design S4, rules 2 and 3):
  *
  * 1. Reads the seller's opening and the car's verified log and checks the seller controls the car
@@ -353,14 +395,17 @@ async function withdraw(ctx: CarsContext, uri: string, err: unknown): Promise<ne
  *    summary with this grant's URI, never the seller's raw data.
  * 3. Signs the dimo_transfer with the seller's head custody key: custody to the buyer's key, the
  *    buyer's commitment, the prior-era marker from `opts.erasable` (always written), effectiveAt
- *    from custodyChangeAt (the seller's clock plus `clockOffsetMs`, strictly after the era start).
- * 4. Submits it; a lost answer counts once the verified head is this transfer.
- * 5. When the directory refuses it (HeadMovedError: the head moved; DirectoryRejectedError: a
- *    stale effectiveAt, or another 400), or signing fails, the summary grant is revoked and the
- *    error is rethrown as is; when that revoke fails too, SummaryGrantNotRevokedError is thrown
- *    (the error as its cause; the grant stays until the next startTransfer or sellCar). When
- *    the outcome is unknown (a network error, a 5xx), the grant is kept, since the sale may have
- *    landed.
+ *    from custodyChangeAt (the seller's clock plus `clockOffsetMs`, read after step 2, strictly
+ *    after the era start). Its other checks run before step 2.
+ * 4. Submits it. On a failure it re-reads the log once: a log that shows this sale (a lost
+ *    answer, or an earlier call's transfer of the same acceptance) counts as sold.
+ * 5. When the directory refuses it (DirectoryRejectedError: a stale effectiveAt, or another 400;
+ *    HeadMovedError when the re-read log has moved past the head the transfer was signed
+ *    against), or signing fails, the summary grant is revoked and the error is rethrown as is;
+ *    when that revoke fails too, SummaryGrantNotRevokedError is thrown (the error as its cause;
+ *    the grant stays until the next startTransfer or sellCar). When the outcome is unknown (a
+ *    network error, a 5xx, a re-read that fails, or a HeadMovedError whose re-read still ends at
+ *    that head: a lagging read), the grant is kept, since the sale may have landed; call again.
  *
  * Nothing is written before step 2. Call it again after any failure: once the log shows this
  * sale it returns it (with the summary grant step 2 made), signing nothing; before that, a
@@ -428,16 +473,18 @@ export async function sellCar(
       `the acceptance is not ${acceptance.custodyKey}'s acceptance of ${car} to ${acceptance.to} for era ${accepted.era} (kind transfer)`
     );
   }
-  const now = new Date(clock(ctx).getTime() + (opts.clockOffsetMs ?? 0));
-  const unsigned = buildCarTransfer({
-    did: car,
-    head: head.operation,
-    prev: head.cid,
-    rotationKeys: [acceptance.custodyKey],
-    controlCommitment: acceptance.commitment,
-    effectiveAt: custodyChangeAt(now, current.start),
-    priorEra: opts.erasable ? "erasable" : "protected",
-  });
+  // The transfer, its effectiveAt from the corrected clock at the time it is called.
+  const transfer = (): UnsignedOperation =>
+    buildCarTransfer({
+      did: car,
+      head: head.operation,
+      prev: head.cid,
+      rotationKeys: [acceptance.custodyKey],
+      controlCommitment: acceptance.commitment,
+      effectiveAt: custodyChangeAt(new Date(clock(ctx).getTime() + (opts.clockOffsetMs ?? 0)), current.start),
+      priorEra: opts.erasable ? "erasable" : "protected",
+    });
+  transfer(); // its checks (the buyer's key and commitment) before anything is written
 
   const grants = await summaryGrants(ctx, car);
   await revokeLeftovers(ctx, grants, current.start, acceptance.to);
@@ -453,16 +500,14 @@ export async function sellCar(
     ).uri;
   let signed: Operation;
   try {
+    // Built now, after the org host's round trips (a slow host, or a sign-in prompt for the grant,
+    // can take minutes): the directory refuses an effectiveAt more than 5 minutes off its clock.
+    const unsigned = transfer();
     signed = { ...unsigned, sig: await key.sign(encodeSigningPayload(unsigned)) };
   } catch (err) {
     return withdraw(ctx, summaryGrant, err);
   }
-  try {
-    await submitCustodyChange(ctx, car, signed);
-  } catch (err) {
-    if (err instanceof HeadMovedError || err instanceof DirectoryRejectedError) return withdraw(ctx, summaryGrant, err);
-    throw err;
-  }
+  await submitSale(ctx, car, signed, opening, acceptance, summaryGrant);
   return { car, era: accepted.era, summaryGrant };
 }
 
