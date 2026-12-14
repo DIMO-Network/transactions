@@ -14,7 +14,8 @@ export type CustodyKind = "move" | "transfer";
 
 /**
  * What a new custody key accepts: `car` handed to `to` (the new controller of record), for era
- * `era` (a move's is the current era, a transfer's the next one), by a `kind` change, under
+ * `era` (a move's is the current era, a transfer's the next one: see custodyAcceptanceText), by a
+ * `kind` change, under
  * `commitment` (the controlCommitment of the operation that hands it over, which opens with `to`'s
  * opening of `era`).
  */
@@ -41,6 +42,13 @@ const invalid = (why: string): never => {
  *     Era: <n>
  *     Kind: move|transfer
  *     Commitment: <controlCommitment>
+ *
+ * Which era the `Era:` line names follows from the kind (design S1), and is the era the
+ * commitment opens: a move names the current era, the one it re-commits and keeps; a transfer names
+ * the next era, the current one plus one, the one the buyer's opening opens. Every implementation
+ * signs that number, and the verifiers refuse any other (dimocli's verifyCustodyProofV2; in the
+ * SDK, moveCar and sellCar pass that era to verifyCustodyAcceptance, and acceptTransfer signs the
+ * next one). This function and verifyCustodyAcceptance take the era as given: the caller derives it.
  *
  * v1 (dimocli) bound only the car, the controller and the era; v2 also binds the kind and the
  * commitment, so a proof for one change can never carry another. Throws PolicyError
@@ -79,8 +87,9 @@ export async function signCustodyAcceptance(signer: Signer, f: CustodyAcceptance
  * True when `proof` is `custodyDidKey`'s acceptance of exactly `f`. The key becomes the only one
  * that can ever sign for the car again, so check this before signing the move or transfer that
  * names it: a key nobody holds, or a proof made for another car, controller, era, kind or
- * commitment, stops here. Never throws: fields the text refuses, a malformed key or proof are
- * false.
+ * commitment, stops here. Pass in `f.era` the era the kind names, never the proof's own claim: the
+ * current era for a move, the next for a transfer (custodyAcceptanceText). Never throws: fields the
+ * text refuses, a malformed key or proof are false.
  */
 export async function verifyCustodyAcceptance(
   f: CustodyAcceptanceFields,
