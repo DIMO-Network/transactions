@@ -76,21 +76,38 @@ async function submitMove(ctx: CarsContext, car: string, signed: Operation): Pro
   }
 }
 
-type GrantTerms = Pick<CarGrant, "to" | "vehicle" | "abilities">;
+/** The terms a re-issued grant copies, and what makes two grants the same. */
+type GrantTerms = Pick<CarGrant, "to" | "vehicle" | "abilities" | "purpose" | "clients" | "validTo">;
 
-/** Same grantee, car and abilities (in any order). */
+const sameSet = (a: readonly string[], b: readonly string[]): boolean => {
+  const x = new Set(a);
+  const y = new Set(b);
+  return x.size === y.size && [...x].every((v) => y.has(v));
+};
+
+/**
+ * The same grant terms: grantee, car, abilities (as a set), purpose (absent reads as shareCar's
+ * default, "login"), clients (as a set; absent is the same as none) and validTo (to the
+ * millisecond, the precision a grant keeps; absent is open-ended). A re-issued grant copies exactly
+ * these, so it matches the grant it came from and a resume never re-issues it twice; two grants
+ * that differ in any of them are both re-issued, so no app loses access a grant gave it.
+ */
 function sameGrant(a: GrantTerms, b: GrantTerms): boolean {
-  if (a.to !== b.to || a.vehicle !== b.vehicle) return false;
-  const x = new Set(a.abilities);
-  const y = new Set(b.abilities);
-  return x.size === y.size && [...x].every((ab) => y.has(ab));
+  return (
+    a.to === b.to &&
+    a.vehicle === b.vehicle &&
+    sameSet(a.abilities, b.abilities) &&
+    (a.purpose ?? "login") === (b.purpose ?? "login") &&
+    sameSet(a.clients ?? [], b.clients ?? []) &&
+    a.validTo?.getTime() === b.validTo?.getTime()
+  );
 }
 
 /**
  * Re-issues each of `from`'s grants of `car` from `to` (same grantee, abilities, purpose, clients
  * and validTo; validity starts now, as shareCar's does), then revokes `from`'s. A grant `to`
- * already holds (same grantee, abilities and car) is not re-issued. An expired grant, or one to
- * `to` itself (it controls the car now), is revoked and not re-issued.
+ * already holds with the same terms (sameGrant) is not re-issued. An expired grant, or one to `to`
+ * itself (it controls the car now), is revoked and not re-issued.
  */
 async function carryShares(from: CarsContext, to: CarsContext, car: string): Promise<Omit<CarMove, "car" | "era">> {
   let reissued = 0;
@@ -143,7 +160,8 @@ async function carryShares(from: CarsContext, to: CarsContext, car: string): Pro
  *
  * Resumable: call it again after any failure. When the log already shows the move to `to`'s
  * opening (the era `from`'s opening is for, now opened by `to`'s), it goes straight to step 5,
- * signing nothing; a grant `to` already holds is not re-issued, so a re-run never duplicates one.
+ * signing nothing; a grant `to` already holds with the same terms (grantee, car, abilities,
+ * purpose, clients, validTo) is not re-issued, so a re-run never duplicates one.
  * A retry before the move landed keeps `to`'s opening, so a late landing of the first move still
  * opens with it. Throws UsageError `self_move` when both contexts are the same person, and
  * InvalidDidError for a car that is not a did:dimo DID, before any request.

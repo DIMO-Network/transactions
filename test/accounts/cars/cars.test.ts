@@ -142,6 +142,20 @@ describe("listCars: each car's state, from /control and the person's opening", (
       BUYER_ERA1,
       { state: "incoming" },
     ],
+    [
+      "an opening of the final era a move to them wrote, before the move lands: incoming, never moved",
+      ["car-genesis-k1-custody"],
+      MOVED_TO,
+      MOVED_ERA0,
+      { state: "incoming" },
+    ],
+    [
+      "the buyer's other account, before its move lands: incoming",
+      ["car-genesis-k1-custody", "car-transfer"],
+      MOVED_TO,
+      MOVED_ERA1,
+      { state: "incoming" },
+    ],
   ] as const)("%s", async (_name, ops, person, opening, want) => {
     const { ctx } = await vectorCarCtx({ ops: [...ops], person, openings: [opening] });
     expect(await listCars(ctx)).toEqual([{ did: VECTOR_CAR, finished: true, ...want }]);
@@ -150,6 +164,18 @@ describe("listCars: each car's state, from /control and the person's opening", (
   it("an opening that is not the person's reads as sold, never active", async () => {
     const { ctx } = await vectorCarCtx({ ops: ["car-genesis-k1-custody"], openings: [{ ...ERA0, controller: BUYER }] });
     expect((await listCars(ctx))[0]!.state).toBe("sold");
+  });
+
+  it("reads a car's audit log only to tell moved from incoming", async () => {
+    const live = await vectorCarCtx({ ops: ["car-genesis-k1-custody"], openings: [ERA0] });
+    await listCars(live.ctx);
+    const sold = await vectorCarCtx({ ops: ["car-genesis-k1-custody", "car-transfer"], openings: [ERA0] });
+    await listCars(sold.ctx);
+    expect(live.directory.auditLog).not.toHaveBeenCalled();
+    expect(sold.directory.auditLog).not.toHaveBeenCalled();
+    const moved = await vectorCarCtx({ ops: ["car-genesis-k1-custody", "car-move"], openings: [ERA0] });
+    expect((await listCars(moved.ctx))[0]!.state).toBe("moved");
+    expect(moved.directory.auditLog).toHaveBeenCalledTimes(1);
   });
 
   it("an opening whose DID the directory does not know is unfinished", async () => {

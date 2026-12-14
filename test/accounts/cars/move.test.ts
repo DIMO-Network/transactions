@@ -203,6 +203,35 @@ describe("moveCar", () => {
     expect(await listShares(a.ctx)).toEqual([]);
   });
 
+  it("two grants to one grantee that differ only in validTo are both re-issued, and a resume duplicates neither", async () => {
+    const { a, b, car } = await twoAccounts();
+    const tomorrow = new Date(NOW.getTime() + 86_400_000);
+    // The expiring grant is listed first: matched loosely, the open-ended one would be dropped.
+    await shareCar(a.ctx, { vehicle: car, to: GRANTEE, abilities: ["telemetry:read"], validTo: tomorrow });
+    await shareCar(a.ctx, { vehicle: car, to: GRANTEE, abilities: ["telemetry:read"] });
+    a.orgHost.deleteRecord.mockRejectedValueOnce(new Error("org host down"));
+
+    await expect(moveCar(a.ctx, b.ctx, car)).rejects.toThrow("org host down");
+    expect(await listShares(b.ctx)).toHaveLength(1);
+    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 2, revoked: 2 });
+
+    const held = await listShares(b.ctx);
+    expect(held.map((g) => g.validTo)).toEqual([tomorrow, undefined]);
+    expect(held.every((g) => g.to === GRANTEE && g.from === OTHER)).toBe(true);
+    expect(await listShares(a.ctx)).toEqual([]);
+  });
+
+  it("two grants to one grantee that differ only in clients are both re-issued", async () => {
+    const { a, b, car } = await twoAccounts();
+    const APP2 = "did:dimo:aaaaaaaaaaaaaaaaaaaaaaaa";
+    await shareCar(a.ctx, { vehicle: car, to: GRANTEE, abilities: ["telemetry:read"], clients: [APP] });
+    await shareCar(a.ctx, { vehicle: car, to: GRANTEE, abilities: ["telemetry:read"], clients: [APP2] });
+
+    expect(await moveCar(a.ctx, b.ctx, car)).toEqual({ car, era: 0, reissued: 2, revoked: 2 });
+    expect((await listShares(b.ctx)).map((g) => g.clients)).toEqual([[APP], [APP2]]);
+    expect(await listShares(a.ctx)).toEqual([]);
+  });
+
   it("a lost answer: the submit applied, its response did not arrive; moveCar sees its move at the head and finishes", async () => {
     const { a, b, car, directory } = await twoAccounts();
     for (const s of shares(car)) await shareCar(a.ctx, s);
@@ -290,6 +319,15 @@ describe("moveCar", () => {
     await moveCar(a.ctx, b.ctx, car);
     expect(await listCars(a.ctx)).toEqual([{ did: car, finished: true, state: "moved" }]);
     expect(await listCars(b.ctx)).toEqual([{ did: car, finished: true, state: "active" }]);
+  });
+
+  it("after a failed submit, the car shows incoming on to and active on from (never moved on an account that never had it)", async () => {
+    const { a, b, car, directory } = await twoAccounts();
+    directory.state.failSubmit = 1;
+    await expect(moveCar(a.ctx, b.ctx, car)).rejects.toThrow("directory down");
+    expect(b.orgHost.store.get(VEHICLE_CONTROL)!.has(car)).toBe(true);
+    expect(await listCars(b.ctx)).toEqual([{ did: car, finished: true, state: "incoming" }]);
+    expect(await listCars(a.ctx)).toEqual([{ did: car, finished: true, state: "active" }]);
   });
 
   it("moves a car back: a fresh opening, never a commitment the log already used", async () => {

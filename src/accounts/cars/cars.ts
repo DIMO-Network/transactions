@@ -23,16 +23,18 @@ export const VEHICLE_CONTROL = "network.dimo.org.vehicleControl";
  * - `active`: the person's opening opens the current era, and the car is not deleted;
  * - `deleted-soft` / `deleted-hard`: the person's opening opens the final era, which their
  *   tombstone closed (hard when it carries the hard marker);
- * - `moved`: the person's opening is for the final era but no longer opens it: they moved the car
- *   to another account of theirs (moveCar), which now holds the era, whatever happened to it since;
- * - `incoming`: the person's opening is for an era after the final one: a sale to them whose
- *   transfer has not landed (yet);
+ * - `moved`: the person's opening is for the final era and once opened it, but no longer does: they
+ *   moved the car to another account of theirs (moveCar), which now holds the era, whatever
+ *   happened to it since;
+ * - `incoming`: a sale or move to the person that has not landed: their opening is for an era after
+ *   the final one, or for the final era with no operation of the car's log ever committed to it;
  * - `sold`: the person's opening is for an earlier era than the final one (they sold the car), or
  *   is not theirs, whatever happened to the car since;
  * - `unfinished`: the directory does not know the DID (addCar's submit failed: finishCar).
  *
- * The state is read from the eras alone, so a `moved` opening is any of the person's for the final
- * era that does not open it: also the opening a moveCar writes before its move lands.
+ * carState reads the eras alone, so it says `moved` for any of the person's openings of the final
+ * era that does not open it; listCars reads the car's log for those and says `incoming` when no
+ * operation ever committed to the opening (a moveCar to the person that failed, or has not landed).
  */
 export type CarState = "active" | "deleted-soft" | "deleted-hard" | "moved" | "incoming" | "sold" | "unfinished";
 
@@ -139,14 +141,24 @@ async function exists(ctx: CarsContext, did: string): Promise<boolean> {
 
 /**
  * The person's cars, from their `vehicleControl` records, each with its state (CarState) from
- * the directory's control state and the person's opening. Reads `/control` once per car.
+ * the directory's control state and the person's opening. Reads `/control` once per car, and the
+ * car's audit log only for an opening carState reads as `moved`: it is `incoming` when no
+ * operation ever committed to it (a move to the person that has not landed), not `moved`.
  */
 export async function listCars(ctx: Pick<CarsContext, "person" | "directory" | "orgHost">): Promise<CarEntry[]> {
   const records = await ctx.orgHost.listRecords(ctx.person, VEHICLE_CONTROL);
   return Promise.all(
-    records.map(async (r) => ({
-      did: r.rkey,
-      ...carState(await ctx.directory.control(r.rkey), openingOf(ctx.person, r.record)),
-    }))
+    records.map(async (r) => {
+      const opening = openingOf(ctx.person, r.record);
+      const state = carState(await ctx.directory.control(r.rkey), opening);
+      if (state.state === "moved" && opening !== null) {
+        const commitment = controlCommitment(opening);
+        const log = await ctx.directory.auditLog(r.rkey);
+        if (!log.some((e) => e.operation.controlCommitment === commitment)) {
+          return { did: r.rkey, finished: true, state: "incoming" as const };
+        }
+      }
+      return { did: r.rkey, ...state };
+    })
   );
 }
