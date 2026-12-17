@@ -8,5 +8,5 @@ coverage/**
 **/*-css.ts
 **/*-svg.ts
 
-# Synced verbatim from did-directory by npm run vectors:sync
+# Synced verbatim from node-services (did-directory/testdata/vectors) by npm run vectors:sync
 test/accounts/fixtures/**
