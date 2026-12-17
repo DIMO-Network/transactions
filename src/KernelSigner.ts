@@ -71,6 +71,7 @@ import { TypeHashResponse } from ":core/types/responses.js";
 import { sendDIMOTokens } from ":core/actions/sendDIMOTokens.js";
 import { pairAftermarketDevice, pairAftermarketDeviceTypeHash, pairAftermarketDeviceWithAdSig } from ":core/actions/pairAftermarketDevice.js";
 import { TurnkeyClient } from "@turnkey/http";
+import { personWallet } from "./personWallet.js";
 import { polygon } from "viem/chains";
 import { burnVehicle, burnVehicleBatch } from ":core/actions/burnVehicle.js";
 import { burnSyntheticDevice, burnSyntheticDeviceBatch } from ":core/actions/burnSyntheticDevice.js";
@@ -80,8 +81,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { transferVehicleAndAftermarketDeviceIDs } from ":core/actions/transferVehicleAndADs.js";
 import { unpairAftermarketDevice } from ":core/actions/unpairAftermarketDevice.js";
 import { ApiKeyStamper } from "@turnkey/api-key-stamper";
-import { generateP256KeyPair, decryptCredentialBundle, getPublicKey } from "@turnkey/crypto";
-import { uint8ArrayToHexString, uint8ArrayFromHexString } from "@turnkey/encoding";
+import { generateP256KeyPair } from "@turnkey/crypto";
 import { claimAndPairDevice } from ":core/actions/claimAndPair.js";
 import { executeTransaction, executeTransactionBatch } from ":core/actions/executeTransaction.js";
 import { createBundlerClient } from "viem/account-abstraction";
@@ -91,6 +91,34 @@ import { withdrawStake } from ":core/actions/withdrawStake.js";
 import { upgradeStake } from ":core/actions/upgradeStake.js";
 import { attachVehicle } from ":core/actions/attachVehicle.js";
 import { detachVehicle } from ":core/actions/detachVehicle.js";
+
+/**
+ * Open a Turnkey session with ACTIVITY_TYPE_STAMP_LOGIN, stamped once by `turnkeyClient`'s
+ * passkey: Turnkey adds `key` to the user as an API key that expires after
+ * `expirationSeconds`. The session stamps with that key pair itself (no credential bundle).
+ */
+async function stampLoginSession(
+  turnkeyClient: TurnkeyClient,
+  organizationId: string,
+  key: { privateKey: string; publicKey: string },
+  timestamp: number,
+  expirationSeconds: string
+): Promise<ApiKeyStamper> {
+  const sessionData = await turnkeyClient.stampLogin({
+    organizationId,
+    type: "ACTIVITY_TYPE_STAMP_LOGIN",
+    timestampMs: timestamp.toString(),
+    parameters: {
+      publicKey: key.publicKey,
+      expirationSeconds,
+      invalidateExisting: false,
+    },
+  });
+  if (!sessionData?.activity?.result?.stampLoginResult?.session) {
+    throw new Error("Turnkey STAMP_LOGIN returned no session");
+  }
+  return new ApiKeyStamper({ apiPublicKey: key.publicKey, apiPrivateKey: key.privateKey });
+}
 
 export class KernelSigner {
   config: _kernelConfig;
@@ -253,7 +281,6 @@ export class KernelSigner {
 
     const timestamp = Date.now();
     const key = generateP256KeyPair();
-    const targetPubHex = key.publicKeyUncompressed;
     const expiration = timestamp + parseInt(this.config.sessionTimeoutSeconds) * 0.75 * 1000;
 
     this.subOrganizationId = subOrganizationId;
@@ -261,23 +288,13 @@ export class KernelSigner {
     this.passkeyClient.valid = true;
     this.passkeyClient.initialized = true;
 
-    const sessionData = await this.passkeyClient.turnkeyClient!.createReadWriteSession({
-      organizationId: this.subOrganizationId,
-      type: "ACTIVITY_TYPE_CREATE_READ_WRITE_SESSION_V2",
-      timestampMs: timestamp.toString(),
-      parameters: {
-        targetPublicKey: targetPubHex,
-        expirationSeconds: this.config.sessionTimeoutSeconds,
-      },
-    });
-
-    const bundle = sessionData.activity.result.createReadWriteSessionResultV2?.credentialBundle;
-    const decryptedBundle = decryptCredentialBundle(bundle!, key.privateKey);
-    const privateKey = decryptedBundle;
-    const apiStamper = new ApiKeyStamper({
-      apiPublicKey: uint8ArrayToHexString(getPublicKey(uint8ArrayFromHexString(privateKey), true)),
-      apiPrivateKey: privateKey,
-    });
+    const apiStamper = await stampLoginSession(
+      this.passkeyClient.turnkeyClient!,
+      this.subOrganizationId!,
+      key,
+      timestamp,
+      this.config.sessionTimeoutSeconds
+    );
 
     const turnkeyClient = new TurnkeyClient({ baseUrl: this.config.turnkeyApiBaseUrl }, apiStamper);
     this.passkeySessionClient.expires = expiration;
@@ -287,7 +304,7 @@ export class KernelSigner {
     });
     const walletAddr = await turnkeyClient.getWalletAccounts({
       organizationId: subOrganizationId,
-      walletId: wallets.wallets[0].walletId,
+      walletId: personWallet(wallets.wallets).walletId,
     });
 
     this.walletAddress = walletAddr.accounts[0].address as `0x${string}`;
@@ -327,7 +344,6 @@ export class KernelSigner {
 
     const timestamp = Date.now();
     const key = generateP256KeyPair();
-    const targetPubHex = key.publicKeyUncompressed;
     const expiration = timestamp + parseInt(this.config.sessionTimeoutSeconds) * 0.75 * 1000;
 
     this.subOrganizationId = subOrganizationId;
@@ -335,23 +351,13 @@ export class KernelSigner {
     this.passkeyClient.valid = true;
     this.passkeyClient.initialized = true;
 
-    const sessionData = await this.passkeyClient.turnkeyClient!.createReadWriteSession({
-      organizationId: this.subOrganizationId,
-      type: "ACTIVITY_TYPE_CREATE_READ_WRITE_SESSION_V2",
-      timestampMs: timestamp.toString(),
-      parameters: {
-        targetPublicKey: targetPubHex,
-        expirationSeconds: this.config.sessionTimeoutSeconds,
-      },
-    });
-
-    const bundle = sessionData.activity.result.createReadWriteSessionResultV2?.credentialBundle;
-    const decryptedBundle = decryptCredentialBundle(bundle!, key.privateKey);
-    const privateKey = decryptedBundle;
-    const apiStamper = new ApiKeyStamper({
-      apiPublicKey: uint8ArrayToHexString(getPublicKey(uint8ArrayFromHexString(privateKey), true)),
-      apiPrivateKey: privateKey,
-    });
+    const apiStamper = await stampLoginSession(
+      this.passkeyClient.turnkeyClient!,
+      this.subOrganizationId!,
+      key,
+      timestamp,
+      this.config.sessionTimeoutSeconds
+    );
 
     const turnkeyClient = new TurnkeyClient({ baseUrl: this.config.turnkeyApiBaseUrl }, apiStamper);
     this.passkeySessionClient.expires = expiration;
@@ -361,7 +367,7 @@ export class KernelSigner {
     });
     const walletAddr = await turnkeyClient.getWalletAccounts({
       organizationId: subOrganizationId,
-      walletId: wallets.wallets[0].walletId,
+      walletId: personWallet(wallets.wallets).walletId,
     });
 
     this.walletAddress = walletAddr.accounts[0].address as `0x${string}`;
@@ -394,24 +400,13 @@ export class KernelSigner {
     const timestamp = Date.now();
     const expiration = timestamp + parseInt(this.config.sessionTimeoutSeconds) * 0.75 * 1000;
     const key = generateP256KeyPair();
-    const targetPubHex = key.publicKeyUncompressed;
-    const sessionData = await this.passkeyClient.turnkeyClient!.createReadWriteSession({
-      organizationId: this.subOrganizationId,
-      type: "ACTIVITY_TYPE_CREATE_READ_WRITE_SESSION_V2",
-      timestampMs: timestamp.toString(),
-      parameters: {
-        targetPublicKey: targetPubHex,
-        expirationSeconds: this.config.sessionTimeoutSeconds,
-      },
-    });
-
-    const bundle = sessionData.activity.result.createReadWriteSessionResultV2?.credentialBundle;
-    const decryptedBundle = decryptCredentialBundle(bundle!, key.privateKey);
-    const privateKey = decryptedBundle;
-    const apiStamper = new ApiKeyStamper({
-      apiPublicKey: uint8ArrayToHexString(getPublicKey(uint8ArrayFromHexString(privateKey), true)),
-      apiPrivateKey: privateKey,
-    });
+    const apiStamper = await stampLoginSession(
+      this.passkeyClient.turnkeyClient!,
+      this.subOrganizationId!,
+      key,
+      timestamp,
+      this.config.sessionTimeoutSeconds
+    );
 
     const turnkeyClient = new TurnkeyClient({ baseUrl: this.config.turnkeyApiBaseUrl }, apiStamper);
     const wallets = await turnkeyClient.getWallets({
@@ -419,7 +414,7 @@ export class KernelSigner {
     });
     const walletAddr = await turnkeyClient.getWalletAccounts({
       organizationId: this.subOrganizationId!,
-      walletId: wallets.wallets[0].walletId,
+      walletId: personWallet(wallets.wallets).walletId,
     });
 
     this.walletAddress = walletAddr.accounts[0].address as `0x${string}`;
@@ -444,7 +439,7 @@ export class KernelSigner {
     });
     const walletAddr = await turnkeyClient.getWalletAccounts({
       organizationId: subOrganizationId,
-      walletId: wallets.wallets[0].walletId,
+      walletId: personWallet(wallets.wallets).walletId,
     });
 
     this.walletAddress = walletAddr.accounts[0].address as `0x${string}`;

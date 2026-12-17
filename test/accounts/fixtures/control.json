@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "era-0",
+      "opening": {
+        "controller": "did:dimo:bzpy22ybsc6kc2rnb2ts5sg5",
+        "era": 0,
+        "salt": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+      },
+      "commitment": "sha256:6zqyw2reGF7F3NOrc7CmHRgiONtDeo_ElvJlwHhwOD4"
+    },
+    {
+      "name": "era-1",
+      "opening": {
+        "controller": "did:dimo:bzpy22ybsc6kc2rnb2ts5sg5",
+        "era": 1,
+        "salt": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+      },
+      "commitment": "sha256:9FUs58hg7zYQJr_Vz1LfIkvJb0-rkHlZAp-QbajIwJE"
+    },
+    {
+      "name": "era-2-pow-40",
+      "opening": {
+        "controller": "did:dimo:bzpy22ybsc6kc2rnb2ts5sg5",
+        "era": 1099511627776,
+        "salt": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+      },
+      "commitment": "sha256:PdqdMZitzb8hpiNkeumIaNKtbOi0NqUo3vLhdsS3TRg"
+    },
+    {
+      "name": "era-max-u64",
+      "opening": {
+        "controller": "did:dimo:bzpy22ybsc6kc2rnb2ts5sg5",
+        "era": 18446744073709551615,
+        "salt": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+      },
+      "commitment": "sha256:CjGbk9fwdqCbniGNkj-p8jF07Q44zykSqFo-Vw1EGIA"
+    },
+    {
+      "name": "other-salt",
+      "opening": {
+        "controller": "did:dimo:bzpy22ybsc6kc2rnb2ts5sg5",
+        "era": 0,
+        "salt": "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8"
+      },
+      "commitment": "sha256:FiNBCZvASz9RnIzucgMt2TS88fHwWzvwsYL0j5b5lUw"
+    },
+    {
+      "name": "controller-max-length",
+      "opening": {
+        "controller": "did:dimo:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "era": 0,
+        "salt": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+      },
+      "commitment": "sha256:MbA8KbQGZcZLAGmY7ZNsGfxsrUsXqJBud8eTrHIFwvY"
+    }
+  ]
+}
