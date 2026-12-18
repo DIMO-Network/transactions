@@ -152,5 +152,16 @@
   },
   "homepage": "https://github.com/DIMO-Network/transactions#readme",
   "author": "Allyson English",
-  "license": "Apache-2.0"
+  "license": "Apache-2.0",
+  "overrides": {
+    "ethers": {
+      "ws": "8.23.1"
+    },
+    "viem": {
+      "ws": "8.23.1"
+    },
+    "@walletconnect/jsonrpc-ws-connection": {
+      "ws": "7.5.15"
+    }
+  }
 }
