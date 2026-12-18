@@ -1312,7 +1312,9 @@ export class KernelSigner {
     client: KernelAccountClient<Transport, Chain, SmartAccount, Client, RpcSchema>,
     callData: `0x${string}`
   ): Promise<`0x${string}`> {
-    const nonce = await client.account!.getNonce();
+    // Key 0, always: from viem 2.58 an unnamed key is a fresh one on every getNonce() of the
+    // same account (wevm/viem#5244), which would put each op of a session in its own nonce lane.
+    const nonce = await client.account!.getNonce({ key: BigInt(0) });
     const userOpHash = await client.sendUserOperation({
       callData: callData,
       nonce: nonce,
