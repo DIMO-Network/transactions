@@ -135,8 +135,10 @@ async function kernelFor(cfg: SdkConfig, opts: SmartAccountOptions): Promise<Ker
   }
   const account = await plainKernelAccount(publicClient, guardSigner(opts.walletViemAccount));
   // Kept only once read: a failed read signed nothing, so the next attempt may read again.
+  // Key 0 named outright: from viem 2.58 an unnamed key is a fresh one on each read of the
+  // same account (wevm/viem#5244); this account is read once, but the lane must not depend on it.
   let nonce: bigint | undefined;
-  return { chain, publicClient, account, nonce: async () => (nonce ??= await account.getNonce()) };
+  return { chain, publicClient, account, nonce: async () => (nonce ??= await account.getNonce({ key: 0n })) };
 }
 
 /**
@@ -361,6 +363,26 @@ function isRefusedSend(e: unknown): boolean {
 }
 
 /**
+ * Was the send answered with JSON that holds neither `result` nor `error`? viem 2.58 and
+ * later throw on such an answer (an HttpRequestError without a status, caused by "Invalid
+ * JSON-RPC response"); earlier viem returned it as an undefined result. Both are the same
+ * answer, so both take the "2xx without the op's hash" path below, whichever viem the app
+ * resolved. A body that is not JSON at all stays an unreadable answer (isRefusedSend).
+ */
+function isAnswerWithoutResult(e: unknown): boolean {
+  for (let cur = e, i = 0; cur instanceof Error && i < 10; i++) {
+    const x = cur as { name?: unknown; status?: unknown; cause?: unknown };
+    if (x.name === "HttpRequestError") {
+      return (
+        x.status === undefined && x.cause instanceof Error && x.cause.message.startsWith("Invalid JSON-RPC response")
+      );
+    }
+    cur = x.cause;
+  }
+  return false;
+}
+
+/**
  * Ask the provider once whether it has the op: found only when the answer carries a
  * `userOperation`. Any other answer, or none, counts as no.
  */
@@ -426,7 +448,8 @@ async function submitUserOperation(
     );
   } catch (e) {
     if (isRefusedSend(e)) throw getUserOperationError(e as Error, { ...userOperation, calls });
-    return unknownOutcome(e);
+    if (!isAnswerWithoutResult(e)) return unknownOutcome(e);
+    result = undefined;
   }
   // A 2xx counts as accepted only when it names this op; null, none or another hash do not.
   if (typeof result === "string" && result.toLowerCase() === hash.toLowerCase()) return hash;

@@ -1206,6 +1206,7 @@ describe("a send without an answer is never sent again elsewhere", () => {
     const answers: [string, (hash: Hex) => string][] = [
       ["a null result", () => JSON.stringify({ jsonrpc: "2.0", id: 1, result: null })],
       ["no result", () => JSON.stringify({ jsonrpc: "2.0", id: 1 })],
+      ["a JSON value that is not an object", () => JSON.stringify("ok")],
       [
         "another hash",
         () =>
@@ -1298,6 +1299,8 @@ describe("a send without an answer is never sent again elsewhere", () => {
     expect(out).toMatchObject({ provider: "gelato" });
     expect(h.sent.map((x) => x.provider)).toEqual(["alchemy", "gelato"]);
     expect(new Set(h.nonceKeys).size).toBe(1);
+    // The kernel's own 2-byte nonce lane is 0 (the key's low 16 bits).
+    expect(h.nonceKeys[0]! & 0xffffn).toBe(0n);
     expect(h.sent[1]!.userOp.nonce).toBe(h.sent[0]!.userOp.nonce);
   });
 
