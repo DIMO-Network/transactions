@@ -58,6 +58,29 @@ export function assertPriorEraMode(mode: unknown): asserts mode is PriorEraMode 
   }
 }
 
+/**
+ * Which node keeps the car's data (node-services' relay, R106): the only service a car's DID
+ * carries for good, `"dimo_storage": {"type": "DimoStorageNode", "endpoint": "https://<hostname>"}`.
+ * It is public, and the directory keeps it in the DID's history after it is taken away.
+ */
+export const STORAGE_SERVICE_ID = "dimo_storage";
+export const STORAGE_SERVICE_TYPE = "DimoStorageNode";
+
+/** A bare lower-case DNS name of two labels or more, as the relay's nodes.ValidHostname. */
+const HOSTNAME = /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/** Whether `address` is exactly `https://` and a hostname: no path, port, user, upper case or trailing slash. */
+export function isNodeAddress(address: unknown): address is string {
+  if (typeof address !== "string" || !address.startsWith("https://")) return false;
+  const host = address.slice("https://".length);
+  return host.length <= 253 && HOSTNAME.test(host);
+}
+
+/** The endpoint of the head's `dimo_storage` as it is written, or null when it has none. Check it with isNodeAddress. */
+export function carNodeAddress(head: UnsignedOperation): string | null {
+  return Object.hasOwn(head.services, STORAGE_SERVICE_ID) ? head.services[STORAGE_SERVICE_ID]!.endpoint : null;
+}
+
 /** RFC 3339 in UTC to the second, as Go's time.RFC3339 writes it: the fraction is dropped, never rounded up. */
 export function rfc3339Seconds(t: Date): string {
   if (!(t instanceof Date) || Number.isNaN(t.getTime())) throw new EncodingError("time_invalid", "not a valid Date");
@@ -68,7 +91,9 @@ export function rfc3339Seconds(t: Date): string {
 
 /**
  * Car (controlled-asset) DID policy: the custody key is the sole rotation key, and the DID
- * carries no verification methods, aliases or services, only a well-formed control commitment.
+ * carries no verification methods or aliases, a well-formed control commitment, and no service
+ * but the node that keeps its data (STORAGE_SERVICE_ID, only in its one form: `service_invalid`
+ * otherwise). The delete and prior-era markers are refused: only their builders write them.
  */
 export function assertCarDid(op: UnsignedOperation, custodyKey: string): void {
   if (op.rotationKeys.length !== 1 || op.rotationKeys[0] !== custodyKey) {
@@ -78,8 +103,14 @@ export function assertCarDid(op: UnsignedOperation, custodyKey: string): void {
     throw new PolicyError("controlled_has_methods", "a controlled DID has no verification methods");
   }
   if (op.alsoKnownAs.length > 0) throw new PolicyError("aliases_not_allowed", "a controlled DID has no aliases");
-  if (Object.keys(op.services).length > 0)
-    throw new PolicyError("services_not_allowed", "a controlled DID has no services");
+  for (const [id, service] of Object.entries(op.services)) {
+    if (id !== STORAGE_SERVICE_ID) {
+      throw new PolicyError("services_not_allowed", `a controlled DID has no services but ${STORAGE_SERVICE_ID}`);
+    }
+    if (service.type !== STORAGE_SERVICE_TYPE || !isNodeAddress(service.endpoint)) {
+      throw new PolicyError("service_invalid", `${id} must be a ${STORAGE_SERVICE_TYPE} at https://<hostname>`);
+    }
+  }
   if (op.controlCommitment === undefined || !isCommitmentFormat(op.controlCommitment)) {
     throw new PolicyError("commitment_invalid", "controlCommitment must be sha256: plus 32 bytes of base64url");
   }
@@ -98,6 +129,55 @@ export function buildCarGenesis(args: { custodyKey: string; commitment: string }
   };
   assertCarDid(op, args.custodyKey);
   return op;
+}
+
+/**
+ * The next operation of a car whose data goes to the node at `address`, or, with null, to none any
+ * more: a plc_operation that changes `dimo_storage` and nothing else. Any `dimo_storage` the head
+ * has, well-formed or not, is replaced or taken away. A prior-era marker the head (a sale) carries
+ * is not copied, since the directory refuses it outside a transfer; the sale it belongs to stays
+ * as it was. The head's custody key signs it. Throws PolicyError
+ * `service_invalid` for an address that is not `https://<hostname>` in lower case,
+ * `services_not_allowed` when the head has another service, `prev_invalid`, `commitment_invalid`
+ * (a head that is not a car's), `rotation_locked` (the head is the car's tombstone), and what assertCarDid throws.
+ */
+export function buildCarServiceUpdate(
+  head: UnsignedOperation,
+  prevCid: string,
+  address: string | null
+): UnsignedOperation {
+  if (head.type === "plc_tombstone") {
+    throw new PolicyError("rotation_locked", "the car is deleted: nothing follows its tombstone");
+  }
+  if (typeof prevCid !== "string" || prevCid === "") {
+    throw new PolicyError("prev_invalid", "prev must be the head's cid");
+  }
+  if (address !== null && !isNodeAddress(address)) {
+    throw new PolicyError("service_invalid", `${JSON.stringify(address)} is not https://<hostname>`);
+  }
+  assertOnlyCarServices(head);
+  const op: UnsignedOperation = {
+    type: "plc_operation",
+    rotationKeys: [...head.rotationKeys],
+    verificationMethods: { ...head.verificationMethods },
+    alsoKnownAs: [...head.alsoKnownAs],
+    services: address === null ? {} : { [STORAGE_SERVICE_ID]: { type: STORAGE_SERVICE_TYPE, endpoint: address } },
+    controlCommitment: head.controlCommitment,
+    prev: prevCid,
+  };
+  assertCarDid(op, head.rotationKeys[0]!);
+  return op;
+}
+
+/** Throws `services_not_allowed` for a head with a service other than its node or a sale's marker. */
+function assertOnlyCarServices(head: UnsignedOperation): void {
+  const other = Object.keys(head.services).find((id) => id !== PRIOR_ERA_SERVICE_ID && id !== STORAGE_SERVICE_ID);
+  if (other !== undefined) {
+    throw new PolicyError(
+      "services_not_allowed",
+      `a controlled DID has no services but ${STORAGE_SERVICE_ID} and a sale's prior-era marker, not ${JSON.stringify(other)}`
+    );
+  }
 }
 
 /**
@@ -192,9 +272,9 @@ function custodyChange(type: "dimo_move" | "dimo_transfer", a: CarCustodyChange)
  * A dimo_move: the current era passes to another controller of record, the owner's other
  * account, with no new era (its number, start and history stay; only its commitment changes) and
  * custody rotated to that account's key. The head's custody key signs it. The directory requires
- * the same state as the head apart from custody, so the head must be a plain car (no methods,
- * aliases or services; a prior-era marker the head carries is not copied: the move must not
- * carry it). `log` is the car's operations, oldest first, up to and including `head`: the
+ * the same state as the head apart from custody, so the head must be a plain car (no methods or
+ * aliases, no service but its node). `dimo_storage` is copied exactly as the head has it; a
+ * prior-era marker is not: the move must not carry it. `log` is the car's operations, oldest first, up to and including `head`: the
  * directory refuses a move to any commitment an operation of the log carried
  * (ValidateMoveCommitment), since an opening of it would verify again (a move back to an era's
  * earlier commitment revives its old holder's opening and grants); so does this builder,
@@ -217,8 +297,10 @@ export function buildCarMove(a: CarCustodyChange & { log: readonly UnsignedOpera
     throw new PolicyError("controlled_has_methods", "a controlled DID has no verification methods");
   }
   if (a.head.alsoKnownAs.length > 0) throw new PolicyError("aliases_not_allowed", "a controlled DID has no aliases");
-  if (Object.keys(a.head.services).some((id) => id !== PRIOR_ERA_SERVICE_ID)) {
-    throw new PolicyError("services_not_allowed", "a controlled DID has no services but a sale's prior-era marker");
+  assertOnlyCarServices(a.head);
+  // As it is, even in a form this SDK wouldn't write: a move that changed it would be refused.
+  if (Object.hasOwn(a.head.services, STORAGE_SERVICE_ID)) {
+    op.services = { [STORAGE_SERVICE_ID]: { ...a.head.services[STORAGE_SERVICE_ID]! } };
   }
   return op;
 }
@@ -226,8 +308,8 @@ export function buildCarMove(a: CarCustodyChange & { log: readonly UnsignedOpera
 /**
  * A dimo_transfer: a sale (or any transfer to another controller) starts the next era under the
  * buyer's commitment and custody key, at `effectiveAt`. Its only service is the prior-era marker
- * with the seller's choice, written for protected too; it never copies the head's services. The
- * seller's head custody key signs it. Throws as buildCarMove does, and PolicyError
+ * with the seller's choice, written for protected too; it never copies the head's services, so
+ * the seller's node (`dimo_storage`) is gone with the sale. The seller's head custody key signs it. Throws as buildCarMove does, and PolicyError
  * `prior_era_invalid`.
  */
 export function buildCarTransfer(a: CarCustodyChange & { priorEra: PriorEraMode }): UnsignedOperation {

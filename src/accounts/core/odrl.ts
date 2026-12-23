@@ -25,6 +25,12 @@ export const READ_ABILITIES = [
 ] as const;
 export type ReadAbility = (typeof READ_ABILITIES)[number];
 
+/**
+ * What a car's controller grants a relay: to send the car's data to the node in the car's document.
+ * No read ability, and never one of READ_ABILITIES: only connectVehicle grants it.
+ */
+export const RELAY_ABILITY = "telemetry:write";
+
 export type CarGrant = {
   from: string;
   to: string;
@@ -41,8 +47,14 @@ const CONTEXT_ODRL = "http://www.w3.org/ns/odrl.jsonld";
 const CONTEXT_DIMO = "https://schema.dimo.zone/odrl/v1";
 const PREFIX = "dimo:";
 
+/** A controller's grant to a relay: RELAY_ABILITY over one car, open-ended, for it alone. */
+export type RelayGrant = { from: string; to: string; vehicle: string; validFrom: Date; issuedAt: Date };
+
+/** A grant of this file's one shape, whatever its abilities. */
+type Grant<A extends string> = Omit<CarGrant, "abilities"> & { abilities: A[] };
+
 const isReadAbility = (a: unknown): a is ReadAbility => (READ_ABILITIES as readonly unknown[]).includes(a);
-const actionOf = (a: ReadAbility): string => PREFIX + a.replace(":", ".");
+const actionOf = (a: string): string => PREFIX + a.replace(":", ".");
 
 /** Go's time.RFC3339Nano in UTC at millisecond precision: no fraction when 0, else trailing zeros trimmed. */
 function formatTime(d: Date): string {
@@ -60,6 +72,22 @@ export function encodeCarGrant(g: CarGrant, uri?: string): Record<string, unknow
     if (!isReadAbility(a))
       throw new UsageError("ability_not_grantable", `ability ${JSON.stringify(a)} cannot be granted`);
   }
+  return encodeGrant(g, uri);
+}
+
+/** The body connectVehicle writes: RELAY_ABILITY and nothing else, from `validFrom` with no end. */
+export function encodeRelayGrant(g: RelayGrant): Record<string, unknown> {
+  return encodeGrant({
+    from: g.from,
+    to: g.to,
+    vehicle: g.vehicle,
+    abilities: [RELAY_ABILITY],
+    validFrom: g.validFrom,
+    issuedAt: g.issuedAt,
+  });
+}
+
+function encodeGrant(g: Grant<string>, uri?: string): Record<string, unknown> {
   if (g.validTo && !(g.validTo.getTime() > g.validFrom.getTime())) {
     throw new UsageError("validity_invalid", "validTo must be after validFrom");
   }
@@ -112,13 +140,25 @@ function parseTime(v: unknown, what: string): Date {
   return d;
 }
 
-function abilityOf(action: unknown): ReadAbility {
-  const ability = READ_ABILITIES.find((a) => actionOf(a) === action);
-  if (!ability) return unsupported(`action ${JSON.stringify(action)} is not one this SDK writes`);
-  return ability;
+export function decodeCarGrant(odrl: unknown): CarGrant & { uri: string } {
+  return decodeGrant(odrl, READ_ABILITIES);
 }
 
-export function decodeCarGrant(odrl: unknown): CarGrant & { uri: string } {
+/**
+ * A stored grant as encodeRelayGrant writes it. Anything else, one with an end, a purpose or
+ * clients included, is EncodingError `odrl_unsupported`.
+ */
+export function decodeRelayGrant(odrl: unknown): RelayGrant & { uri: string } {
+  const g = decodeGrant(odrl, [RELAY_ABILITY]);
+  if (g.validTo || g.purpose !== undefined || g.clients) unsupported("a relay's grant has no end, purpose or clients");
+  return { from: g.from, to: g.to, vehicle: g.vehicle, validFrom: g.validFrom, issuedAt: g.issuedAt, uri: g.uri };
+}
+
+function decodeGrant<A extends string>(odrl: unknown, allowed: readonly A[]): Grant<A> & { uri: string } {
+  const abilityOf = (action: unknown): A => {
+    const ability = allowed.find((a) => actionOf(a) === action);
+    return ability ?? unsupported(`action ${JSON.stringify(action)} is not one this SDK writes here`);
+  };
   if (!isObj(odrl)) return unsupported("not an object");
   onlyKeys(
     odrl,
@@ -172,7 +212,7 @@ export function decodeCarGrant(odrl: unknown): CarGrant & { uri: string } {
   if (!validFrom) return unsupported("the grant has no validity start");
   if (validTo && validTo.getTime() <= validFrom.getTime()) unsupported("validity end is not after its start");
 
-  const grant: CarGrant & { uri: string } = {
+  const grant: Grant<A> & { uri: string } = {
     from: str(odrl.assigner, "assigner"),
     to: str(odrl.assignee, "assignee"),
     vehicle,

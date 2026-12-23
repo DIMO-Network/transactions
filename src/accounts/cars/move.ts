@@ -382,6 +382,11 @@ async function finishMove(
  * revoked all the same, so the app loses that earlier history. listShares skips grants the SDK
  * cannot decode, so moveCar neither re-issues nor revokes them: they stop verifying once the car
  * moves, and verify again if it moves back.
+ *
+ * A car connected to a node (connectVehicle) keeps its address in the document, as the directory
+ * wants. The relay's grant is one of those listShares skips: it was the old account's word, so
+ * nothing is sent after the move until the new account connects the car itself. The new account
+ * can also just take the address away (disconnectVehicle).
  */
 export async function moveCar(
   from: CarsContext,
