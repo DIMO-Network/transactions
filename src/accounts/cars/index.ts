@@ -35,6 +35,16 @@ export {
 } from "./delete.js";
 export { blockingCars, type CarsGateContext } from "./gate.js";
 export { type CarMove, CarMoveIncompleteError, type DroppedShare, moveCar, type MoveCarOptions } from "./move.js";
+export {
+  connectVehicle,
+  type ConnectVehicleArgs,
+  disconnectVehicle,
+  type DisconnectVehicleArgs,
+  type NodeStep,
+  relayGrantKey,
+  VehicleConnectError,
+  VehicleDisconnectError,
+} from "./node.js";
 export { openRepository } from "./repository.js";
 export { carAccess, DELEGATION, listShares, revokeShare, shareCar, type ShareCarArgs } from "./sharing.js";
 export {

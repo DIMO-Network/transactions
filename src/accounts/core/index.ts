@@ -18,16 +18,21 @@ export {
   assertPriorEraMode,
   buildCarGenesis,
   buildCarMove,
+  buildCarServiceUpdate,
   buildCarTombstone,
   buildCarTransfer,
   type CarCustodyChange,
   type CarDeleteMode,
+  carNodeAddress,
   DELETE_SERVICE_ID,
   DELETE_SERVICE_TYPE,
+  isNodeAddress,
   PRIOR_ERA_SERVICE_ID,
   PRIOR_ERA_SERVICE_TYPE,
   type PriorEraMode,
   rfc3339Seconds,
+  STORAGE_SERVICE_ID,
+  STORAGE_SERVICE_TYPE,
 } from "./car-ops.js";
 export { controlCommitment, type ControlOpening, newControlSalt, verifyControlOpening } from "./control.js";
 export {
@@ -48,7 +53,17 @@ export {
   PolicyError,
   type PolicyErrorCode,
 } from "./errors.js";
-export { type CarGrant, decodeCarGrant, encodeCarGrant, READ_ABILITIES, type ReadAbility } from "./odrl.js";
+export {
+  type CarGrant,
+  decodeCarGrant,
+  decodeRelayGrant,
+  encodeCarGrant,
+  encodeRelayGrant,
+  READ_ABILITIES,
+  type ReadAbility,
+  RELAY_ABILITY,
+  type RelayGrant,
+} from "./odrl.js";
 export {
   buildAddKey,
   buildGenesis,

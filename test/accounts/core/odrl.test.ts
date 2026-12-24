@@ -4,9 +4,12 @@ import { describe, expect, it } from "vitest";
 import {
   type CarGrant,
   decodeCarGrant,
+  decodeRelayGrant,
   encodeCarGrant,
+  encodeRelayGrant,
   READ_ABILITIES,
   type ReadAbility,
+  RELAY_ABILITY,
 } from "../../../src/accounts/core/index.js";
 
 type GoRecord = {
@@ -93,6 +96,53 @@ describe("summary:read, the buyer's ability after a sale", () => {
     const o = clone(encodeCarGrant({ ...base, abilities: ["summary:read"] }, URI));
     expect(perm(o).action).toEqual(["dimo:summary.read"]);
     expect(decodeCarGrant(o).abilities).toEqual(["summary:read"]);
+  });
+});
+
+describe("a relay's grant", () => {
+  const at = new Date("2026-12-23T19:00:00Z");
+  const grant = { from: "did:dimo:owner", to: "did:dimo:relay", vehicle: "did:dimo:car", validFrom: at, issuedAt: at };
+  it("is the body in the relay's API notes, field for field", () => {
+    expect(clone(encodeRelayGrant(grant))).toEqual({
+      "@context": ["http://www.w3.org/ns/odrl.jsonld", "https://schema.dimo.zone/odrl/v1"],
+      "@type": "Agreement",
+      profile: "https://schema.dimo.zone/odrl/v1",
+      assigner: "did:dimo:owner",
+      assignee: "did:dimo:relay",
+      permission: [
+        {
+          target: "did:dimo:car",
+          "@type": "Asset",
+          action: ["dimo:telemetry.write"],
+          constraint: [{ leftOperand: "dateTime", operator: "gteq", rightOperand: "2026-12-23T19:00:00Z" }],
+        },
+      ],
+      "dimo:redelegate": { mode: "none" },
+      "dcterms:issued": "2026-12-23T19:00:00Z",
+    });
+  });
+  it("gives that and nothing more, whatever else the caller passes", () => {
+    const o = clone(encodeRelayGrant({ ...grant, abilities: ["telemetry:read"], clients: ["did:dimo:x"] } as never));
+    expect(o).toEqual(clone(encodeRelayGrant(grant)));
+  });
+  it("reads back as a relay's grant, and never as one of a car's shares; nor the other way", () => {
+    const o = { ...clone(encodeRelayGrant(grant)), uid: URI };
+    expect(decodeRelayGrant(o)).toEqual({ ...grant, uri: URI });
+    expect(() => decodeCarGrant(o)).toThrow(/telemetry.write/);
+    expect(() => decodeRelayGrant(goodOdrl())).toThrow(/telemetry.read/);
+    expect((READ_ABILITIES as readonly string[]).includes(RELAY_ABILITY)).toBe(false);
+    expect(() => encodeCarGrant({ ...base, abilities: [RELAY_ABILITY as ReadAbility] })).toThrow();
+  });
+  it("one with an end, a purpose or clients is not the grant connectVehicle writes", () => {
+    for (const extra of [
+      { leftOperand: "dateTime", operator: "lteq", rightOperand: "2027-01-01T00:00:00Z" },
+      { leftOperand: "purpose", operator: "eq", rightOperand: "x" },
+      { leftOperand: "dimo:client", operator: "isAnyOf", rightOperand: ["did:dimo:x"] },
+    ]) {
+      const o = { ...clone(encodeRelayGrant(grant)), uid: URI };
+      perm(o).constraint.push(extra);
+      expect(() => decodeRelayGrant(o)).toThrow(/no end, purpose or clients/);
+    }
   });
 });
 

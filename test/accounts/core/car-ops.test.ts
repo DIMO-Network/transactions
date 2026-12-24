@@ -4,9 +4,11 @@ import {
   assertCarDid,
   buildCarGenesis,
   buildCarMove,
+  buildCarServiceUpdate,
   buildCarTombstone,
   buildCarTransfer,
   type CarCustodyChange,
+  carNodeAddress,
   computeCid,
   controlCommitment,
   DELETE_SERVICE_ID,
@@ -15,6 +17,7 @@ import {
   encodeOperationCbor,
   encodeSigningPayload,
   EncodingError,
+  isNodeAddress,
   type Operation,
   PolicyError,
   type PolicyErrorCode,
@@ -22,6 +25,8 @@ import {
   PRIOR_ERA_SERVICE_TYPE,
   type PriorEraMode,
   rfc3339Seconds,
+  STORAGE_SERVICE_ID,
+  STORAGE_SERVICE_TYPE,
   type UnsignedOperation,
 } from "../../../src/accounts/core/index.js";
 import { DeactivatedError, InvalidDidError } from "../../../src/accounts/errors.js";
@@ -96,6 +101,21 @@ describe("assertCarDid", () => {
   });
   it("services_not_allowed", () => {
     expect(code({ ...good, services: { s: { type: "t", endpoint: "https://x" } } })).toBe("services_not_allowed");
+  });
+  it("takes the car's node, in its one form", () => {
+    const at = (type: string, endpoint: string) => code({ ...good, services: { dimo_storage: { type, endpoint } } });
+    expect(at("DimoStorageNode", "https://nodes.acme.com")).toBeUndefined();
+    expect(at("Other", "https://nodes.acme.com")).toBe("service_invalid");
+    expect(at("DimoStorageNode", "https://nodes.acme.com/")).toBe("service_invalid");
+    expect(
+      code({
+        ...good,
+        services: {
+          dimo_storage: { type: "DimoStorageNode", endpoint: "https://nodes.acme.com" },
+          s: { type: "t", endpoint: "https://x" },
+        },
+      })
+    ).toBe("services_not_allowed");
   });
   it("commitment_invalid", () => {
     expect(code({ ...good, controlCommitment: undefined })).toBe("commitment_invalid");
@@ -368,5 +388,116 @@ describe("buildCarMove and buildCarTransfer: Go's vectors, byte for byte, and Go
         "prior_era_invalid"
       );
     });
+  });
+});
+
+describe("a car's node: buildCarServiceUpdate, and what a move and a sale do with it", () => {
+  const named = (n: string) => (vectors.cases as unknown as Case[]).find((x) => x.name === n)!;
+  const genesis = signedVector("car-genesis-k1-custody");
+  const NODE = "https://nodes.acme.com";
+  const service = { [STORAGE_SERVICE_ID]: { type: STORAGE_SERVICE_TYPE, endpoint: NODE } };
+  const code = (f: () => unknown): string | undefined => {
+    try {
+      f();
+    } catch (e) {
+      return (e as { code?: string }).code;
+    }
+    return undefined;
+  };
+
+  it("changes the address and nothing else", () => {
+    expect(STORAGE_SERVICE_ID).toBe("dimo_storage");
+    expect(STORAGE_SERVICE_TYPE).toBe("DimoStorageNode");
+    const op = buildCarServiceUpdate(genesis, c.cid, NODE);
+    const { sig: _sig, ...head } = genesis;
+    expect(op).toEqual({ ...head, services: service, prev: c.cid });
+    expect(carNodeAddress(op)).toBe(NODE);
+    // Taken away again, it's the genesis's state.
+    const off = buildCarServiceUpdate(op, "QmPrev", null);
+    expect(off).toEqual({ ...head, prev: "QmPrev" });
+    expect(carNodeAddress(off)).toBeNull();
+  });
+
+  it("did-directory gives the signed update this cid (node-services dae241d, its own ValidateUpdate and ValidateTransition)", async () => {
+    const op = buildCarServiceUpdate(genesis, c.cid, NODE);
+    const sig = await k1Signer(c.signerPrivateKeyHex).sign(encodeSigningPayload(op));
+    expect(computeCid({ ...op, sig })).toBe("QmSUputSryarEE5pQmHptTC7bXvLCPG4peCmqcRyd1NMKG");
+  });
+
+  it("replaces another node's address, and one in a form it would never write", () => {
+    const head = (endpoint: string) => ({
+      ...genesis,
+      services: { dimo_storage: { type: "DimoStorageNode", endpoint } },
+    });
+    expect(buildCarServiceUpdate(head("https://old.example"), "QmPrev", NODE).services).toEqual(service);
+    expect(buildCarServiceUpdate(head("https://OLD.example/x"), "QmPrev", null).services).toEqual({});
+  });
+
+  it("leaves out a sale's marker: the directory refuses it outside a transfer", () => {
+    const op = buildCarServiceUpdate(signedVector("car-transfer-erasable"), named("car-transfer-erasable").cid, NODE);
+    expect(op.services).toEqual(service);
+    expect(op.type).toBe("plc_operation");
+    expect(op.effectiveAt).toBeUndefined();
+  });
+
+  it("refuses, before anything is signed: other addresses, other services, a deleted car, a DID that is no car", () => {
+    for (const bad of [
+      "",
+      "nodes.acme.com",
+      "http://nodes.acme.com",
+      "https://nodes.acme.com/",
+      "https://nodes.acme.com:443",
+      "https://NODES.acme.com",
+      "https://nodes.acme.com/x",
+      "https://u@nodes.acme.com",
+      "https://nodes.acme.com?x",
+      "https://localhost",
+      "https://10.0.0.1",
+      "https://nodes.acme.com.",
+      "https://-a.acme.com",
+      " https://nodes.acme.com",
+      "https://nodes.acme.com\n",
+      "https://nödes.acme.com",
+      `https://${"a.".repeat(130)}com`,
+    ]) {
+      expect(isNodeAddress(bad), bad).toBe(false);
+      expect(
+        code(() => buildCarServiceUpdate(genesis, c.cid, bad)),
+        bad
+      ).toBe("service_invalid");
+    }
+    expect(isNodeAddress("https://xn--ndes-5qa.acme.com")).toBe(true);
+    expect(isNodeAddress(undefined)).toBe(false);
+    const other = { ...genesis, services: { dimo_org_host: { type: "DimoOrgHost", endpoint: "https://x.example" } } };
+    expect(code(() => buildCarServiceUpdate(other, c.cid, NODE))).toBe("services_not_allowed");
+    expect(code(() => buildCarServiceUpdate(genesis, "", NODE))).toBe("prev_invalid");
+    expect(code(() => buildCarServiceUpdate(signedVector("car-tombstone-soft"), c.cid, NODE))).toBe("rotation_locked");
+    expect(code(() => buildCarServiceUpdate(signedVector("tombstone"), c.cid, NODE))).toBe("rotation_locked");
+    expect(code(() => buildCarServiceUpdate(signedVector("genesis-wallet-only"), c.cid, null))).toBeDefined();
+  });
+
+  const change = (name: string) => ({
+    did: c.did,
+    rotationKeys: [...named(name).unsigned.rotationKeys],
+    controlCommitment: named(name).unsigned.controlCommitment!,
+    effectiveAt: named(name).unsigned.effectiveAt!,
+    prev: "QmPrev",
+  });
+
+  it("a move carries the address exactly as the head has it", () => {
+    for (const endpoint of [NODE, "https://NODES.acme.com/x"]) {
+      const services = { dimo_storage: { type: "DimoStorageNode", endpoint } };
+      const op = buildCarMove({ ...change("car-move"), head: { ...genesis, services }, log: [genesis] });
+      expect(op.services).toEqual(services);
+    }
+  });
+
+  it("a sale drops it: the buyer's car names no node", () => {
+    const op = buildCarTransfer({
+      ...change("car-transfer-protected"),
+      head: { ...genesis, services: service },
+      priorEra: "protected",
+    });
+    expect(op.services).toEqual({ [PRIOR_ERA_SERVICE_ID]: { type: PRIOR_ERA_SERVICE_TYPE, endpoint: "protected" } });
   });
 });

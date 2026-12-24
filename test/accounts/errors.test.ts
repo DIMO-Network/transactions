@@ -62,6 +62,8 @@ describe("error hierarchy", () => {
         "UserOperationPendingError",
         "UserOperationRevertedError",
         "UserOperationUnknownError",
+        "VehicleConnectError",
+        "VehicleDisconnectError",
       ].sort()
     );
     for (const [name, cls] of classes) {

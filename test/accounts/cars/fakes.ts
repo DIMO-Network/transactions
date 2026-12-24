@@ -78,6 +78,30 @@ function transitionRefusal(log: readonly Operation[], op: Operation, now: Date):
   return undefined;
 }
 
+/** The two markers, each refused outside its one operation (did-directory's ValidateUpdate). */
+function markerRefusal(op: Operation): string | undefined {
+  if (op.type !== "dimo_transfer" && Object.hasOwn(op.services, "dimo_prior_era")) {
+    return "dimo_prior_era is only for dimo_transfer";
+  }
+  if (op.type !== "plc_tombstone" && Object.hasOwn(op.services, "dimo_delete")) {
+    return "dimo_delete is only for a tombstone";
+  }
+  return undefined;
+}
+
+/** did-directory's sameStateExceptCustody, for a move: its services are the head's, a sale's marker aside. */
+function moveStateRefusal(head: Operation, op: Operation): string | undefined {
+  if (op.type !== "dimo_move") return undefined;
+  const plain = (o: Operation) =>
+    JSON.stringify(
+      Object.entries(o.services)
+        .filter(([id]) => id !== "dimo_prior_era")
+        .map(([id, s]) => [id, s.type, s.endpoint])
+        .sort()
+    );
+  return plain(head) === plain(op) ? undefined : "dimo_move may only rotate rotationKeys and re-commit control";
+}
+
 /**
  * did-directory's ValidateMoveCommitment, run after the transition rules: a dimo_move's
  * commitment must be one no operation of the log carried. The refusal's text, or undefined.
@@ -93,7 +117,7 @@ function moveCommitmentRefusal(log: readonly Operation[], op: Operation): string
  * An in-memory directory: logs per DID. submit checks an update in did-directory's order
  * (internal/handlers/validate.go checkUpdate): a deactivated head (400), prev (409, HeadMovedError),
  * the signature (400), then the transition's time rules (400, transitionRefusal) on its clock
- * `state.now`, then a move's commitment against the whole log (400, moveCommitmentRefusal); each
+ * `state.now` (after the markers' and a move's state rules), then a move's commitment against the whole log (400, moveCommitmentRefusal); each
  * refusal worded as the directory words it. `failSubmit` makes the next submits
  * throw. `people` are person DIDs it resolves without a log of theirs; resolve throws
  * DeactivatedError for a DID whose log ends in a tombstone, as the real client does on a 410.
@@ -151,7 +175,11 @@ export function fakeDirectory(events: Events, seed: Record<string, Operation[]> 
         if (!signedBy(op, head.rotationKeys)) {
           throw new DirectoryRejectedError("invalid signature: update signature invalid");
         }
-        const refused = transitionRefusal(log, op, state.now()) ?? moveCommitmentRefusal(log, op);
+        const refused =
+          markerRefusal(op) ??
+          moveStateRefusal(head, op) ??
+          transitionRefusal(log, op, state.now()) ??
+          moveCommitmentRefusal(log, op);
         if (refused !== undefined) throw new DirectoryRejectedError(`invalid transition: ${refused}`);
       }
       logs.set(did, [...(log ?? []), op]);
@@ -199,9 +227,12 @@ export function fakeOrgHost(events: Events, opts: { registered?: boolean } = {})
     getOrg: vi.fn(async () => ({ key: DIMO_ORG })),
     putRecord: vi.fn(async (org: string, c: string, rkey: string, body: unknown) => {
       events.push(`put ${c}`);
-      coll(c).set(rkey, { uri: `at://${org}/${c}/${rkey}`, rkey, record: body, committedBy: org });
-      commit(org, "put", c, rkey, body);
-      return { uri: `at://${org}/${c}/${rkey}` };
+      const uri = `at://${org}/${c}/${rkey}`;
+      // Like the real host: a policy is stamped with its address.
+      const record = c === "network.dimo.delegation" ? { ...(body as object), uid: uri } : body;
+      coll(c).set(rkey, { uri, rkey, record, committedBy: org });
+      commit(org, "put", c, rkey, record);
+      return { uri };
     }),
     createRecord: vi.fn(async (org: string, c: string, body: unknown) => {
       const rkey = `3k${++n}`;

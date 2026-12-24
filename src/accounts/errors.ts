@@ -13,7 +13,7 @@ export {
 const describe = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
 
 /** The service a request went to. */
-export type SdkService = "accounts" | "dauth" | "directory" | "org host" | "turnkey";
+export type SdkService = "accounts" | "dauth" | "directory" | "org host" | "relay" | "turnkey";
 
 /**
  * fetch itself rejected (offline, DNS, TLS, CORS, abort) on a call to accounts, dauth,
@@ -455,7 +455,10 @@ export type UsageErrorCode =
   | "language_invalid"
   | "car_deleted"
   | "car_not_controlled"
-  | "cars_required";
+  | "cars_required"
+  | "node_address_invalid"
+  | "node_address_changed"
+  | "write_pending";
 
 /** The SDK was called in a way it refuses: a missing scope or config, a misbehaving DpopKey, or a guarded action. */
 export class UsageError extends AccountSdkError {
