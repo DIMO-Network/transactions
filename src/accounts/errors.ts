@@ -359,10 +359,16 @@ export class NoAccountError extends AccountsError {
 }
 
 /**
- * loginWithPhone's proof is good, but no account has the number (404 `not_found`). Keep the
- * PhoneCodeProof in memory, ask for the person's email, sign them in or up by email with
- * `sessionKey: proof.sessionKey`, then call attachPhone with the proof. The proof is not on
- * this error, because apps log errors and it holds the number, a token and a private key.
+ * loginWithPhone's proof is good, but the number signs in to no account (404 `not_found`). Keep
+ * the PhoneCodeProof in memory, ask for the person's email, sign them in or up by email with
+ * `sessionKey: proof.sessionKey`, then call attachPhone with the proof.
+ *
+ * It doesn't mean that no account has the number. One may, while its email isn't verified or
+ * Turnkey no longer holds the number for it, so attachPhone can still answer
+ * `on_another_account` or `cannot_hold_phone`.
+ *
+ * The proof is not on this error, because apps log errors and it holds the number, a token and a
+ * private key.
  */
 export class NoPhoneAccountError extends AccountsError {
   declare readonly code: "not_found";

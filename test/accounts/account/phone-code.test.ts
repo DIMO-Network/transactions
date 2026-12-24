@@ -197,6 +197,11 @@ describe("toUsPhone", () => {
     expect(toUsPhone("\u202a+1 (212) 555-0123\u202c")).toBe(PHONE);
   });
 
+  it.each(["２１２５５５０１２３", "（２１２）５５５－０１２３", "＋１ ２１２ ５５５ ０１２３"])(
+    "reads the full-width digits and signs a Japanese or Chinese keyboard types: %s",
+    (t) => expect(toUsPhone(t)).toBe(PHONE)
+  );
+
   it("keeps another country's number as it is: a leading + says which country, whatever the length", () => {
     expect(toUsPhone("+44 20 7946 0958")).toBe("+442079460958");
     expect(toUsPhone("+212 555 0123")).toBe("+2125550123");

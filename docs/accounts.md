@@ -121,10 +121,11 @@ Every error is an `AccountSdkError` with a stable `code`; branch on the class or
 
 ### Phone codes (US and Canada)
 
+Signing in with a texted code:
+
 ```ts
 import {
   attachPhone,
-  detachPhone,
   getPhoneCodeStatus,
   loginWithEmail,
   loginWithPhone,
@@ -136,8 +137,7 @@ import {
 
 const { signIn, offers, country } = await getPhoneCodeStatus(cfg); // what to show
 
-const phone = toUsPhone("(212) 555-0123"); // "+12125550123"
-// Pass `session` when someone is signed in.
+const phone = toUsPhone("(212) 555-0123"); // "+12125550123": the calls send `phone` as given
 const { codeId, encryptionTarget } = await requestPhoneCode(cfg, { phone });
 const proof = await provePhoneCode(cfg, { phone, codeId, code, encryptionTarget }); // good for 10 minutes
 
@@ -146,22 +146,76 @@ try {
   ({ session, subOrganizationId } = await loginWithPhone(cfg, { proof, deviceKey }));
 } catch (e) {
   if (!(e instanceof NoPhoneAccountError)) throw e;
-  // No account has the number. Sign in (or up) by email with the same key, then attach it.
+  // The number signs in to no account. Sign in (or up) by email with the same key, then attach it.
   ({ session, subOrganizationId } = await loginWithEmail(cfg, { ...emailCode, sessionKey: proof.sessionKey }));
   // `turnkey` stamps with proof.sessionKey, which is now a key of the account's Turnkey user.
-  await attachPhone(cfg, turnkey, { session, subOrganizationId, proof });
+  await attachPhone(cfg, turnkey, { session, subOrganizationId, proof }); // it can ask first: see below
 }
-
-await detachPhone(cfg, turnkey, { session, subOrganizationId }); // remove it again
 ```
 
-The code is sealed on the device as an email code is, and `loginWithPhone` answers what `loginWithEmail` does, with the account's `email`. `requestPhoneCode` answers the same way whether or not the number is on an account. A proof that doesn't check out, one older than 10 minutes included, is `loginWithPhone`'s 401 `unauthenticated`; only `attachPhone` says `phone_code_expired`.
+Someone signed in adds a number. `turnkey` stamps with their current session key; the proof has a key of its own:
 
-After a texted code accounts itself emails the account about the sign-in. Pass `deviceKey` (the one `recordSignInWithSession` takes) to `loginWithPhone`, and to `loginWithEmail` when its code went by `sms`, and accounts sends no email for a device it knows.
+```ts
+import {
+  AccountsError,
+  attachPhone,
+  detachPhone,
+  provePhoneCode,
+  requestPhoneCode,
+} from "@dimo-network/transactions/accounts";
 
-`attachPhone` never takes a number away without being told to. `AccountsError` `has_other_phone` means the account has another number, whose last two digits are in `details.last2`: ask the person, then call again with `replace: true`. `on_another_account` means the number is on someone else's account: ask, then send `move: true`. `moved_recently` (a number moves once in 24 hours), `cannot_hold_phone` (support has to fix the account) and `phone_code_expired` have no flag. If its answer is lost, call it again with the same proof. `attachPhone` and `detachPhone` answer the account as `GET /me` does, where `phone` is `{ number, verifiedAt }` or null. An accounts service without phone numbers sends no `phone`, which reads as null.
+const { codeId, encryptionTarget } = await requestPhoneCode(cfg, { phone, session });
+const proof = await provePhoneCode(cfg, { phone, codeId, code, encryptionTarget });
+
+const agreed: { replace?: boolean; move?: boolean } = {}; // what the person has said yes to so far
+let me;
+while (!me) {
+  try {
+    me = await attachPhone(cfg, turnkey, { session, subOrganizationId, proof, ...agreed });
+  } catch (e) {
+    if (!(e instanceof AccountsError)) throw e;
+    if (e.code === "has_other_phone" && (await confirmReplace(e.details?.last2))) agreed.replace = true;
+    else if (e.code === "on_another_account" && (await confirmMove())) agreed.move = true;
+    else throw e;
+  }
+}
+
+await detachPhone(cfg, turnkey, { session, subOrganizationId }); // takes the number off again
+```
+
+The code is sealed on the device as an email code is, and `loginWithPhone` answers what `loginWithEmail` does, with the account's `email`. `requestPhoneCode` answers the same way whether or not the number is on an account. `attachPhone` and `detachPhone` answer the account as `GET /me` does, where `phone` is `{ number, verifiedAt }` or null. An accounts service without phone numbers sends no `phone`, which reads as null.
+
+What the refusals mean, all `AccountsError`:
+
+| Call                                                | Answer                                  | Next step                                                                                                         |
+| --------------------------------------------------- | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `requestPhoneCode`                                  | 400 `phone_unsupported`                 | Not a US or Canada number: ask for another                                                                        |
+| `requestPhoneCode`                                  | 400 `phone_refused`                     | The number can't get texts: ask for another                                                                       |
+| `provePhoneCode`                                    | 401 `unauthenticated`                   | The code is wrong, used or expired. The third wrong try spends it: offer a new code                               |
+| `loginWithPhone`                                    | 404 `not_found` (`NoPhoneAccountError`) | Sign in or up by email, then `attachPhone`                                                                        |
+| `loginWithPhone`                                    | 401 `unauthenticated`                   | The proof is used up, over 10 minutes old or doesn't check out: ask for a new code                                |
+| `attachPhone`                                       | 409 `has_other_phone`                   | The account has another number, ending in `details.last2`: ask the person, then add `replace: true`               |
+| `attachPhone`                                       | 409 `on_another_account`                | The number is on another account: ask the person, then add `move: true`                                           |
+| `attachPhone`                                       | 409 `moved_recently`                    | A number moves once in 24 hours: try again tomorrow                                                               |
+| `attachPhone`                                       | 409 `cannot_hold_phone`                 | The account's email isn't verified, or the person can't change their own Turnkey account: only support can fix it |
+| `attachPhone`                                       | 410 `phone_code_expired`                | The proof is used up or over 10 minutes old: ask for a new code                                                   |
+| `requestPhoneCode`, `loginWithPhone`, `attachPhone` | 503 `phone_off`                         | Texted codes are switched off, or off for this number: offer email, and don't retry                               |
+| any                                                 | 429 `rate_limited`                      | Wait `retryAfterSeconds`                                                                                          |
+| any                                                 | 503 `unavailable`                       | Send the same call again shortly                                                                                  |
+
+**Two questions can follow each other.** accounts asks one thing at a time. An account that has another number, taking one that is on someone else's account, gets `has_other_phone` and then `on_another_account`. Keep the flags the person already agreed to and add the new one, as above: with `move: true` alone, accounts asks about `has_other_phone` again.
+
+**A code is proven once.** `provePhoneCode` spends the code when it succeeds, so keep the proof: proving the same code again is a 401. After a 503 `unavailable` from `loginWithPhone` the proof is still good, so send the same call again.
+
+**When an answer is lost** (`NetworkError`), the call may have worked. Send it again as it was. `attachPhone` with the same proof and the same flags succeeds even if the first one did. `provePhoneCode` may have spent the code, and `loginWithPhone` the proof: a 401 then means "ask for a new code".
+
+**`NoPhoneAccountError` doesn't mean that no account has the number.** One may, while its email isn't verified or Turnkey no longer holds the number for it. So `on_another_account` or `cannot_hold_phone` can still follow from `attachPhone`.
+
+After a texted code accounts itself emails the account about the sign-in. Pass `deviceKey` (the one `recordSignInWithSession` takes) to `loginWithPhone`, and to `loginWithEmail` when its code went by `sms`, and accounts sends no email for a device it knows. Call `recordSignInWithSession` after the other sign-ins: an emailed code, a passkey or a sign-up.
 
 A `PhoneCodeProof` holds the number, a token and the session's private key. Keep it in memory: not in a log, an analytics event or a route's params. Errors made from accounts' answers to these calls carry none of them, nor the code or the session you passed: the SDK cuts them, and anything shaped like a US or Canada number, out of the message and `details`. Turnkey errors propagate as they are from `attachPhone` and `detachPhone`; accounts was then not asked, and nothing changed.
+
+Don't log a `/me` answer: its `phone` is the person's number.
 
 ### Deleting the account
 
@@ -326,7 +380,7 @@ The token is bound to the DPoP key's thumbprint (`cnf.jkt`), so a restored token
 
 ## Before publishing
 
-0.11.0 adds the phone calls and `MeResponse.phone`. Nothing else needs a newer accounts service: against one without the phone routes the phone calls fail with `AccountsError` `unknown_error` (404), and everything else works as before.
+0.11.0 adds the phone calls and `MeResponse.phone`. `phone` is required in the type, so a `MeResponse` built by hand (a test's, say) now needs `phone: null`. It holds the person's phone number, so an app that logs `/me` answers must stop. Nothing else needs a newer accounts service: against one without the phone routes the phone calls fail with `AccountsError` `unknown_error` (404), and everything else works as before.
 
 0.7.0 changes the email-code contract (breaking): `requestEmailCode` needs `encryptionTarget` in the answer, `loginWithEmail` and a code signup call `POST /api/v2/email-codes/verify`, and both read `session` instead of `credentialBundle`. Publish it only after the accounts service with those routes (Turnkey's `INIT_OTP_V3`, `VERIFY_OTP_V2` and `OTP_LOGIN_V2`) is deployed to every environment the release targets, dev included. Against an older accounts every code login and code signup fails: `requestEmailCode` with `AccountsError` `invalid_response` (no `encryptionTarget`), and `/email-codes/verify` doesn't exist there.
 

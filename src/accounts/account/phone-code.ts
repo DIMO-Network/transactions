@@ -25,9 +25,9 @@ export interface PhoneCodeStatus {
 }
 
 /**
- * A number proven by its texted code: good for 10 minutes, for loginWithPhone or attachPhone.
- * It holds the number, a token and a private key: keep it in memory, never in a log, an
- * analytics event or a route's params.
+ * A number proven by its texted code: good for 10 minutes, and used up by the loginWithPhone or
+ * attachPhone that succeeds. It holds the number, a token and a private key: keep it in memory,
+ * never in a log, an analytics event or a route's params.
  */
 export interface PhoneCodeProof {
   phone: string;
@@ -67,11 +67,12 @@ export async function getPhoneCodeStatus(cfg: SdkConfig): Promise<PhoneCodeStatu
 }
 
 /**
- * Ask accounts to text a code (POST /api/v2/phone-codes). Pass `session` when someone is
- * signed in. accounts answers the same way whether or not the number is on an account, and
- * whether or not it sent anything. Keep `encryptionTarget` with `codeId` for provePhoneCode.
- * Refusals are AccountsError `phone_unsupported` (not a US or Canada number), `phone_refused`
- * (it can't get texts), `rate_limited` and `phone_off`.
+ * Ask accounts to text a code (POST /api/v2/phone-codes). `phone` must be toUsPhone's answer:
+ * it is sent as given. Pass `session` when someone is signed in. accounts answers the same way
+ * whether or not the number is on an account, and whether or not it sent anything. Keep
+ * `encryptionTarget` with `codeId` for provePhoneCode. Refusals are AccountsError
+ * `phone_unsupported` (not a US or Canada number), `phone_refused` (it can't get texts),
+ * `rate_limited` and `phone_off` (a 503 not to retry).
  */
 export async function requestPhoneCode(
   cfg: SdkConfig,
@@ -94,8 +95,13 @@ export async function requestPhoneCode(
  * Prove the number with the code the person typed, as loginWithEmail does for an email: seal
  * it on the device with `sessionKey` (a fresh P-256 pair by default), trade it at POST
  * /api/v2/phone-codes/verify for a token bound to that key, and sign the login message. The
- * code itself never leaves the device. The answer goes to loginWithPhone, or to attachPhone.
- * Errors before anything is sent are loginWithEmail's.
+ * code itself never leaves the device. `phone` must be toUsPhone's answer, as for
+ * requestPhoneCode. The proof goes to loginWithPhone, or to attachPhone.
+ *
+ * Success spends the code: keep the proof, because proving the same code again is a 401.
+ * Errors before anything is sent are loginWithEmail's. After that, a wrong, used or expired code
+ * is AccountsError `unauthenticated` (401; the third wrong try spends the code), and too many
+ * wrong codes for the number are `rate_limited`.
  */
 export async function provePhoneCode(
   cfg: SdkConfig,
@@ -108,10 +114,15 @@ export async function provePhoneCode(
 
 /**
  * Sign in to the account that has the number (POST /api/v2/login/phone). The answer is
- * loginWithEmail's with the account's `email`, and its session key is the proof's. No account
- * has the number: NoPhoneAccountError. `deviceKey` is recordSignInWithSession's: with it,
- * accounts sends no new-sign-in email for a device it knows. A proof that doesn't check out,
- * one older than 10 minutes included, is AccountsError `unauthenticated` (401).
+ * loginWithEmail's with the account's `email`, and its session key is the proof's. The number
+ * signs in to no account: NoPhoneAccountError. `deviceKey` is recordSignInWithSession's: with
+ * it, accounts sends no new-sign-in email for a device it knows.
+ *
+ * After a 503 `unavailable` the proof is still good: send the same call again, and don't prove
+ * the code again. A proof that is used up, older than 10 minutes or otherwise doesn't check out
+ * is `unauthenticated` (401): ask for a new code. That includes a repeat after a lost answer
+ * (NetworkError), which may have used the proof up. `rate_limited` and `phone_off` (a 503 not to
+ * retry) are the other refusals.
  */
 export async function loginWithPhone(
   cfg: SdkConfig,
@@ -165,15 +176,21 @@ async function stampPhone(
 
 /**
  * Put the proven number on the signed-in account (PUT /api/v2/me/phone). `turnkey` must stamp
- * with the user's own credential for the sub-org, normally the session key: Turnkey opens a
- * text-code session only for a number it holds, so the update goes there too.
+ * with the user's own credential for the sub-org, normally the current session's key, which
+ * needn't be the proof's: Turnkey opens a text-code session only for a number it holds, so the
+ * update goes there too.
  *
- * accounts asks before it takes a number away. AccountsError `has_other_phone` (with
- * `details.last2`, the end of the number the account has now): ask the person, then call again
- * with `replace: true`. `on_another_account`: likewise, with `move: true`. `moved_recently`,
- * `cannot_hold_phone` and `phone_code_expired` can't be answered with a flag. If the answer is
- * lost, call again with the same proof. Turnkey errors propagate as they are (an expired session
- * key is `@turnkey/http`'s TurnkeyRequestError), and accounts was then not asked.
+ * accounts asks before it takes a number away, one thing at a time. AccountsError
+ * `has_other_phone` (with `details.last2`, the end of the number the account has now): ask the
+ * person, then call again with `replace: true`. `on_another_account`: likewise, with
+ * `move: true`. One can follow the other, so keep the flags already agreed to and add the new
+ * one: `move: true` alone brings `has_other_phone` back. After a lost answer or a 503
+ * `unavailable`, send the same call with the same flags.
+ *
+ * No flag answers the rest: `moved_recently` (a number moves once in 24 hours),
+ * `cannot_hold_phone` (only support can fix the account), `phone_code_expired` (ask for a new
+ * code) and `phone_off` (a 503 not to retry). Turnkey errors propagate as they are (an expired
+ * session key is `@turnkey/http`'s TurnkeyRequestError), and accounts was then not asked.
  */
 export async function attachPhone(
   cfg: SdkConfig,
@@ -218,12 +235,13 @@ export async function detachPhone(
  * A typed or pasted US or Canada number in E.164: the digits, and a leading + if there is one.
  * Without a +, 10 digits, or 11 starting with 1, become +1…. Anything else is returned as its
  * digits: accounts decides whether a number is valid, so an unfinished or foreign one is
- * `phone_unsupported` there.
+ * `phone_unsupported` there. Full-width digits and signs count as the plain ones.
  */
 export function toUsPhone(typed: string): string {
-  const digits = typed.replace(/\D/g, "");
+  const text = typed.normalize("NFKC"); // "２１２" to "212", "＋" to "+"
+  const digits = text.replace(/\D/g, "");
   // Leading: before the first digit. Numbers copied from Contacts start with invisible marks.
-  if (/^[^\d+]*\+/.test(typed)) return `+${digits}`;
+  if (/^[^\d+]*\+/.test(text)) return `+${digits}`;
   if (digits.length === 10) return `+1${digits}`;
   if (digits.length === 11 && digits.startsWith("1")) return `+${digits}`;
   return digits;

@@ -72,7 +72,10 @@ export interface MeResponse extends SessionAccountView {
   credentialIds: string[];
   /** Whether a texted code signs in to the account. */
   hasPhone: boolean;
-  /** The account's confirmed number (E.164) and when it was confirmed (ISO 8601), or null. */
+  /**
+   * The account's confirmed number (E.164) and when it was confirmed (ISO 8601), or null. It is
+   * the person's phone number: don't log this answer.
+   */
   phone: { number: string; verifiedAt: string } | null;
 }
 
@@ -291,7 +294,9 @@ export async function deleteAccountWithSession(
 
 /**
  * POST /api/v2/me/sign-ins: tell accounts a browser signed in, so it can email a notice for
- * a new one. Call it after any sign-in. Resolves on 204, whether or not a notice goes out.
+ * a new one. Call it after an emailed code, a passkey or a sign-up. After a texted code accounts
+ * sends the notice itself: pass `deviceKey` to the login instead. Resolves on 204, whether or not
+ * a notice goes out.
  */
 export async function recordSignInWithSession(cfg: SdkConfig, session: string, req: MeSignInRequest): Promise<void> {
   const body: MeSignInRequest = {
