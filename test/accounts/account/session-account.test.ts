@@ -47,6 +47,7 @@ const me = (over: Record<string, unknown> = {}) => ({
   hasPasskey: false,
   credentialIds: [],
   hasPhone: false,
+  phone: null,
   ...over,
 });
 
@@ -251,6 +252,7 @@ describe("getMeWithSession", () => {
       hasPasskey: true,
       credentialIds: ["c1"],
       hasPhone: true,
+      phone: { number: "+12125550123", verifiedAt: "2026-12-24T10:00:00.000Z" },
       smartAccount: { address: wallet, chain: "BASE" },
     });
     const f = vi.fn(async () => json(answer));
@@ -258,6 +260,20 @@ describe("getMeWithSession", () => {
     const [url, init] = callOf(f);
     expect(url).toBe("https://accounts.test/api/v2/me");
     expect(init.method ?? "GET").toBe("GET");
+  });
+  it("reads a /me without phone as phone: null", async () => {
+    const { phone: _, ...older } = me();
+    const f = vi.fn(async () => json(older));
+    expect(older).not.toHaveProperty("phone");
+    expect(await getMeWithSession(cfg(f), SESSION)).toEqual(me({ phone: null }));
+    // The /me writes answer the same shape.
+    expect(await deployWallet(cfg(f), SESSION)).toHaveProperty("phone", null);
+  });
+  it("a phone that is not { number, verifiedAt } is invalid_response", async () => {
+    for (const phone of ["+12125550123", {}, { number: "+12125550123" }]) {
+      const f = vi.fn(async () => json(me({ phone })));
+      await expect(getMeWithSession(cfg(f), SESSION)).rejects.toMatchObject({ code: "invalid_response" });
+    }
   });
   it("a body without hasPasskey, credentialIds and hasPhone is invalid_response", async () => {
     const f = vi.fn(async () => json(account()));

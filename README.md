@@ -14,7 +14,7 @@ npm install @dimo-network/transactions
 
 The non-custodial DIMO accounts SDK (sign-in, device keys, account helpers, smart accounts) ships in this package as subpath modules:
 
-- `@dimo-network/transactions/accounts`: signers and account flows.
+- `@dimo-network/transactions/accounts`: signers and account flows, with sign-in by email code, texted code (US and Canada numbers) or passkey.
 - `@dimo-network/transactions/accounts/auth`: sign-in, DPoP and authenticated fetch only. It loads no `viem`, ZeroDev or Turnkey code.
 - `@dimo-network/transactions/accounts/directory`: the verifying did-directory client only. It loads no `viem`, ZeroDev or Turnkey code.
 - `@dimo-network/transactions/accounts/core`: encoding and verification only. It loads no `viem`, ZeroDev or Turnkey code.

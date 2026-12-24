@@ -51,7 +51,7 @@ const isLoginResult = (b: Record<string, unknown>): boolean =>
   (b.did === null || typeof b.did === "string");
 
 // Both flags are required: a missing one is invalid_response, never a reassuring default.
-const isEmailLoginResult = (b: Record<string, unknown>): boolean =>
+export const isEmailLoginResult = (b: Record<string, unknown>): boolean =>
   isLoginResult(b) &&
   typeof b.session === "string" &&
   typeof b.emailVerified === "boolean" &&
