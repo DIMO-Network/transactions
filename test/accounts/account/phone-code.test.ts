@@ -377,11 +377,11 @@ describe("loginWithPhone", () => {
     expect(e).not.toBeInstanceOf(NoPhoneAccountError);
   });
 
-  it("an expired proof is phone_code_expired", async () => {
-    const w = world({ "POST /login/phone": () => refusal(410, "phone_code_expired", "text code expired") });
+  it("a proof that doesn't check out, an expired one included, is accounts' 401", async () => {
+    const w = world({ "POST /login/phone": () => refusal(401, "unauthenticated", "invalid or expired code") });
     await expect(loginWithPhone(w.cfg, { proof: await prove(w) })).rejects.toMatchObject({
-      code: "phone_code_expired",
-      status: 410,
+      code: "unauthenticated",
+      status: 401,
     });
   });
 

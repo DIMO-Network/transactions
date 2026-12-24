@@ -382,6 +382,16 @@ describe("loginWithEmail: the code is sealed on the device, and the login signed
     ).toBe(true);
   });
 
+  it("sends the device key to /login/email when given, and only there", async () => {
+    const w = world();
+    const deviceKey = "k".repeat(22);
+    const args = { email: "a@b.c", codeId: "c1", code: CODE, encryptionTarget: w.enclave.encryptionTarget };
+    await loginWithEmail(w.cfg, { ...args, deviceKey });
+    expect(w.sent.map((s) => s.body.deviceKey)).toEqual([undefined, deviceKey]);
+    await loginWithEmail(w.cfg, { ...args, deviceKey: undefined });
+    expect(w.sent[3]!.body).not.toHaveProperty("deviceKey");
+  });
+
   it("returns accounts' answer with session, plus the session key it used (a fresh P-256 pair by default)", async () => {
     const w = world();
     const r = await login(w);

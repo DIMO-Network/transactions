@@ -155,7 +155,9 @@ try {
 await detachPhone(cfg, turnkey, { session, subOrganizationId }); // remove it again
 ```
 
-The code is sealed on the device as an email code is, and `loginWithPhone` answers what `loginWithEmail` does, with the account's `email`. `requestPhoneCode` answers the same way whether or not the number is on an account.
+The code is sealed on the device as an email code is, and `loginWithPhone` answers what `loginWithEmail` does, with the account's `email`. `requestPhoneCode` answers the same way whether or not the number is on an account. A proof that doesn't check out, one older than 10 minutes included, is `loginWithPhone`'s 401 `unauthenticated`; only `attachPhone` says `phone_code_expired`.
+
+After a texted code accounts itself emails the account about the sign-in. Pass `deviceKey` (the one `recordSignInWithSession` takes) to `loginWithPhone`, and to `loginWithEmail` when its code went by `sms`, and accounts sends no email for a device it knows.
 
 `attachPhone` never takes a number away without being told to. `AccountsError` `has_other_phone` means the account has another number, whose last two digits are in `details.last2`: ask the person, then call again with `replace: true`. `on_another_account` means the number is on someone else's account: ask, then send `move: true`. `moved_recently` (a number moves once in 24 hours), `cannot_hold_phone` (support has to fix the account) and `phone_code_expired` have no flag. If its answer is lost, call it again with the same proof. `attachPhone` and `detachPhone` answer the account as `GET /me` does, where `phone` is `{ number, verifiedAt }` or null. An accounts service without phone numbers sends no `phone`, which reads as null.
 

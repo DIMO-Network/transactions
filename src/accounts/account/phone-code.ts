@@ -110,8 +110,8 @@ export async function provePhoneCode(
  * Sign in to the account that has the number (POST /api/v2/login/phone). The answer is
  * loginWithEmail's with the account's `email`, and its session key is the proof's. No account
  * has the number: NoPhoneAccountError. `deviceKey` is recordSignInWithSession's: with it,
- * accounts sends no new-sign-in email for a device it knows. A proof older than 10 minutes is
- * AccountsError `phone_code_expired`.
+ * accounts sends no new-sign-in email for a device it knows. A proof that doesn't check out,
+ * one older than 10 minutes included, is AccountsError `unauthenticated` (401).
  */
 export async function loginWithPhone(
   cfg: SdkConfig,
