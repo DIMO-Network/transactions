@@ -247,8 +247,9 @@ export async function connectVehicle(ctx: CarsContext, args: ConnectVehicleArgs)
  * Stops sending a car's data to a node: the relay's link first, then the address in the car's
  * document, then the grant. A step that fails doesn't stop the next, since each one alone stops
  * new data; what is left is VehicleDisconnectError's `left`. Safe to repeat. Data the node already
- * has stays there, and so does the address in the directory's history. A car that was sold or
- * deleted has no address left to take away, so only the link and the grant are.
+ * has stays there, and so does the address in the directory's history. A car that was sold,
+ * deleted or moved to another account has no address of this person's left, so only the link and
+ * the grant are taken away; an address that a move carried along is the new account's to remove.
  */
 export async function disconnectVehicle(ctx: CarsContext, args: DisconnectVehicleArgs): Promise<void> {
   const { vehicle, relay, address } = args;
@@ -263,7 +264,14 @@ export async function disconnectVehicle(ctx: CarsContext, args: DisconnectVehicl
   };
   await attempt("link", args.unlink);
   if (address !== null) {
-    await attempt("address", () => publish(ctx, vehicle, null, (now) => now === address));
+    await attempt("address", async () => {
+      try {
+        await publish(ctx, vehicle, null, (now) => now === address);
+      } catch (err) {
+        // Another account holds the car now: what its document names is that account's word.
+        if (!(err instanceof UsageError && err.code === "car_not_controlled")) throw err;
+      }
+    });
   }
   await attempt("grant", () => ctx.orgHost.deleteRecord(ctx.person, DELEGATION, relayGrantKey(relay, vehicle)));
   if (Object.keys(causes).length > 0) throw new VehicleDisconnectError(vehicle, causes);

@@ -18,7 +18,7 @@ import {
   VehicleConnectError,
   VehicleDisconnectError,
 } from "../../../src/accounts/cars/index.js";
-import { carNodeAddress, type Operation } from "../../../src/accounts/core/index.js";
+import { carNodeAddress, encodeSigningPayload, type Operation } from "../../../src/accounts/core/index.js";
 import {
   DidNotFoundError,
   DirectoryUnavailableError,
@@ -162,6 +162,31 @@ describe("connectVehicle", () => {
     expect(w.events).toEqual([`put ${DELEGATION}`, "link"]);
   });
 
+  it("writes the grant again when the stored one hasn't started yet", async () => {
+    const w = await world();
+    const start = w.a.ctx.now!;
+    w.a.ctx.now = () => new Date(start().getTime() + 3_600_000);
+    w.link.mockRejectedValueOnce(new Error("stopped here"));
+    await failure(connectVehicle(w.a.ctx, w.connect));
+    w.a.ctx.now = start;
+    w.events.length = 0;
+    await connectVehicle(w.a.ctx, w.connect);
+    expect(w.events).toEqual([`put ${DELEGATION}`, "link", "submit car"]);
+  });
+
+  it("publishes again over an entry of another type that names the same address", async () => {
+    const w = await world();
+    await connectVehicle(w.a.ctx, w.connect);
+    const { sig, ...head } = w.head();
+    void sig;
+    const odd = { ...head, services: { dimo_storage: { type: "Other", endpoint: NODE } } };
+    const [key] = await w.a.ctx.custody.keys();
+    const signed = { ...odd, sig: await key!.sign(encodeSigningPayload(odd)) };
+    w.directory.logs.set(w.car, [...w.directory.logs.get(w.car)!.slice(0, -1), signed]);
+    await connectVehicle(w.a.ctx, w.connect);
+    expect(w.head().services).toEqual({ dimo_storage: { type: "DimoStorageNode", endpoint: NODE } });
+  });
+
   it("moves a car to another node: the new address replaces the old one", async () => {
     const w = await world();
     await connectVehicle(w.a.ctx, w.connect);
@@ -300,6 +325,17 @@ describe("a car with an address", () => {
     await connectVehicle(b.ctx, w.connect);
     await disconnectVehicle(b.ctx, w.disconnect);
     expect(w.head().services).toEqual({});
+  });
+
+  it("the old account's disconnect is done with the link and the grant: the address is the new one's", async () => {
+    const w = await world();
+    await connectVehicle(w.a.ctx, w.connect);
+    const b = account(OTHER, w.directory, w.events, 0x3000);
+    await moveCar(w.a.ctx, b.ctx, w.car);
+    w.events.length = 0;
+    await disconnectVehicle(w.a.ctx, w.disconnect);
+    expect(w.events).toEqual(["unlink", `delete ${DELEGATION}`]);
+    expect(carNodeAddress(w.head())).toBe(NODE);
   });
 
   it("is sold without it, and the buyer can choose a node of their own", async () => {
