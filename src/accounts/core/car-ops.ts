@@ -59,7 +59,7 @@ export function assertPriorEraMode(mode: unknown): asserts mode is PriorEraMode 
 }
 
 /**
- * Which node keeps the car's data (node-services' relay, R106): the only service a car's DID
+ * Which node keeps the car's data (node-services' relay): the only service a car's DID
  * carries for good, `"dimo_storage": {"type": "DimoStorageNode", "endpoint": "https://<hostname>"}`.
  * It is public, and the directory keeps it in the DID's history after it is taken away.
  */
