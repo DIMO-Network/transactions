@@ -3,6 +3,8 @@ import {
   buildCarServiceUpdate,
   carNodeAddress,
   computeCid,
+  controlCommitment,
+  type ControlOpening,
   decodeRelayGrant,
   encodeRelayGrant,
   encodeSigningPayload,
@@ -167,6 +169,16 @@ async function carLog(ctx: CarsContext, vehicle: string): Promise<AuditEntry[]> 
 }
 
 /**
+ * Whether the log shows that the person held the car and holds it no more. Not when it never
+ * names their opening: it may only be behind a move or a sale to them.
+ */
+function wasTheirs(log: readonly AuditEntry[], opening: ControlOpening): boolean {
+  const theirs = controlCommitment(opening);
+  const held = log.map((e) => e.operation.controlCommitment === theirs);
+  return held.includes(true) && !held.at(-1);
+}
+
+/**
  * Publishes `address` as the car's node (null: takes it away), signed by the car's custody key.
  * `needed` reads the head and says whether anything has to change. A lost answer counts once the
  * verified head is this operation; a head that moved is read again.
@@ -182,7 +194,10 @@ async function publish(
     const last = log.at(-1)!;
     // A deleted or sold car has no address of the person's left: nothing to take away.
     if (!needed(carNodeAddress(last.operation), last.operation)) return;
-    const { head, key } = await controlledHead(ctx, vehicle, await readOpening(ctx, vehicle), log);
+    const opening = await readOpening(ctx, vehicle);
+    // Another account holds the car now: what its document names is that account's word.
+    if (address === null && wasTheirs(log, opening)) return;
+    const { head, key } = await controlledHead(ctx, vehicle, opening, log);
     const { sig, ...unsigned } = head.operation;
     void sig;
     const op = buildCarServiceUpdate(unsigned, head.cid, address);
@@ -250,6 +265,7 @@ export async function connectVehicle(ctx: CarsContext, args: ConnectVehicleArgs)
  * has stays there, and so does the address in the directory's history. A car that was sold,
  * deleted or moved to another account has no address of this person's left, so only the link and
  * the grant are taken away; an address that a move carried along is the new account's to remove.
+ * For that account it stays in `left` while the directory's answer is behind the move.
  */
 export async function disconnectVehicle(ctx: CarsContext, args: DisconnectVehicleArgs): Promise<void> {
   const { vehicle, relay, address } = args;
@@ -264,14 +280,7 @@ export async function disconnectVehicle(ctx: CarsContext, args: DisconnectVehicl
   };
   await attempt("link", args.unlink);
   if (address !== null) {
-    await attempt("address", async () => {
-      try {
-        await publish(ctx, vehicle, null, (now) => now === address);
-      } catch (err) {
-        // Another account holds the car now: what its document names is that account's word.
-        if (!(err instanceof UsageError && err.code === "car_not_controlled")) throw err;
-      }
-    });
+    await attempt("address", () => publish(ctx, vehicle, null, (now) => now === address));
   }
   await attempt("grant", () => ctx.orgHost.deleteRecord(ctx.person, DELEGATION, relayGrantKey(relay, vehicle)));
   if (Object.keys(causes).length > 0) throw new VehicleDisconnectError(vehicle, causes);

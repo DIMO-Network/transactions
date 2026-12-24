@@ -338,6 +338,21 @@ describe("a car with an address", () => {
     expect(carNodeAddress(w.head())).toBe(NODE);
   });
 
+  it("the new account's disconnect isn't done while its read of the directory is behind the move", async () => {
+    const w = await world();
+    await connectVehicle(w.a.ctx, w.connect);
+    const b = account(OTHER, w.directory, w.events, 0x3000);
+    const before = w.directory.logs.get(w.car)!;
+    await moveCar(w.a.ctx, b.ctx, w.car);
+    const moved = w.directory.logs.get(w.car)!;
+    w.directory.logs.set(w.car, before);
+    const err = (await failure(disconnectVehicle(b.ctx, w.disconnect))) as VehicleDisconnectError;
+    expect(err.left).toEqual(["address"]);
+    w.directory.logs.set(w.car, moved);
+    await disconnectVehicle(b.ctx, w.disconnect);
+    expect(carNodeAddress(w.head())).toBeNull();
+  });
+
   it("is sold without it, and the buyer can choose a node of their own", async () => {
     const w = await world();
     await connectVehicle(w.a.ctx, w.connect);
