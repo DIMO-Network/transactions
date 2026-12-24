@@ -286,12 +286,10 @@ export class AccountsError extends AccountSdkError {
 
   /**
    * Read a non-ok accounts response into an AccountsError (tolerates non-JSON bodies).
-   * `secrets` are cut out of the message and the details, should the server repeat one: apps
-   * log errors, and send them to error reporters.
+   * `clean` takes what must not be repeated out of the message and the details: apps log
+   * errors, and send them to error reporters.
    */
-  static async fromResponse(res: Response, secrets: readonly string[] = []): Promise<AccountsError> {
-    const clean = (text: string): string =>
-      secrets.reduce((t, secret) => (secret ? t.split(secret).join("[removed]") : t), text);
+  static async fromResponse(res: Response, clean: (text: string) => string = (t) => t): Promise<AccountsError> {
     let code = "unknown_error";
     let message = `accounts returned HTTP ${res.status}`;
     let details: Record<string, unknown> | undefined;
@@ -301,15 +299,22 @@ export class AccountsError extends AccountSdkError {
         const { code: c, message: m, ...rest } = e as Record<string, unknown>;
         if (typeof c === "string") code = c;
         if (typeof m === "string") message = clean(m);
-        // Cleaned as text, to reach nested fields and their names. A secret written as a bare
-        // JSON number no longer parses, which leaves the details out.
-        if (Object.keys(rest).length > 0) details = JSON.parse(clean(JSON.stringify(rest))) as Record<string, unknown>;
+        if (Object.keys(rest).length > 0) details = cleanJson(rest, clean) as Record<string, unknown>;
       }
     } catch {
-      /* non-JSON body, or details that can't be shown */
+      /* non-JSON body */
     }
     return new AccountsError(code, res.status, message, parseRetryAfter(res.headers.get("retry-after")), details);
   }
+}
+
+/** `value` (parsed JSON) with `clean` run over every string, number and field name in it. */
+function cleanJson(value: unknown, clean: (text: string) => string): unknown {
+  if (typeof value === "string") return clean(value);
+  if (typeof value === "number") return clean(String(value)) === String(value) ? value : clean(String(value));
+  if (Array.isArray(value)) return value.map((v) => cleanJson(v, clean));
+  if (typeof value !== "object" || value === null) return value;
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [clean(k), cleanJson(v, clean)]));
 }
 
 /**

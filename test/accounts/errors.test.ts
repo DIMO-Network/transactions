@@ -152,8 +152,8 @@ describe("error hierarchy", () => {
   });
 
   describe("AccountsError.fromResponse details", () => {
-    const read = (body: unknown, secrets?: string[]) =>
-      sdk.AccountsError.fromResponse(new Response(JSON.stringify(body), { status: 409 }), secrets);
+    const read = (body: unknown, clean?: (text: string) => string) =>
+      sdk.AccountsError.fromResponse(new Response(JSON.stringify(body), { status: 409 }), clean);
 
     it("holds the envelope's fields beside code and message", async () => {
       const e = await read({ error: { code: "has_other_phone", message: "x", last2: "42" }, beside: 1 });
@@ -167,27 +167,24 @@ describe("error hierarchy", () => {
       }
     );
 
-    it("takes the given secrets out of the message and every field, not out of the code", async () => {
+    it("cleans the message and every field, name and number in the details, not the code", async () => {
       const e = await read(
         {
           error: {
-            code: "has_other_phone",
+            code: "seen_4938",
             message: "saw 4938",
             last2: "42",
-            deep: [{ code: "is 4938 it", "4938": 1 }],
+            deep: [{ code: "is 4938 it", "4938": 1, n: 4938 }, 7, true, null],
           },
         },
-        ["4938", "phone", ""]
+        (text) => text.split("4938").join("[removed]")
       );
-      expect(e.code).toBe("has_other_phone");
-      expect(e.message).toBe("has_other_phone: saw [removed]");
-      expect(e.details).toEqual({ last2: "42", deep: [{ code: "is [removed] it", "[removed]": 1 }] });
-    });
-
-    it("leaves the details out when a secret is a bare number in them", async () => {
-      const e = await read({ error: { code: "conflict", message: "x", seen: 4938 } }, ["4938"]);
-      expect(e).toMatchObject({ code: "conflict", message: "conflict: x" });
-      expect(e.details).toBeUndefined();
+      expect(e.code).toBe("seen_4938");
+      expect(e.message).toBe("seen_4938: saw [removed]");
+      expect(e.details).toEqual({
+        last2: "42",
+        deep: [{ code: "is [removed] it", "[removed]": 1, n: "[removed]" }, 7, true, null],
+      });
     });
   });
 

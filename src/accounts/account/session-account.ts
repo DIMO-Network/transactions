@@ -174,11 +174,11 @@ const isMeResponse = (b: Record<string, unknown>): boolean =>
     (isObject(b.phone) && typeof b.phone.number === "string" && typeof b.phone.verifiedAt === "string"));
 
 /** A MeResponse. An accounts that doesn't know phone numbers yet sends no `phone`: that is null. */
-export async function readMe(res: Response, secrets?: readonly string[]): Promise<MeResponse> {
+export async function readMe(res: Response, clean?: (text: string) => string): Promise<MeResponse> {
   const me = await accountsJson<Omit<MeResponse, "phone"> & Partial<Pick<MeResponse, "phone">>>(
     res,
     isMeResponse,
-    secrets
+    clean
   );
   return { ...me, phone: me.phone ?? null };
 }
@@ -186,7 +186,8 @@ export async function readMe(res: Response, secrets?: readonly string[]): Promis
 const isCreateAccountResponse = (b: Record<string, unknown>): boolean =>
   isAccountView(b.account) && (b.session === undefined || typeof b.session === "string");
 
-const url = (cfg: SdkConfig, path: string): string => `${normalizeUrl(cfg.accountsUrl)}/api/v2${path}`;
+/** The v2 route `path` on accounts. */
+export const url = (cfg: SdkConfig, path: string): string => `${normalizeUrl(cfg.accountsUrl)}/api/v2${path}`;
 
 export function bearer(session: string): Record<string, string> {
   if (typeof session !== "string" || session === "") {

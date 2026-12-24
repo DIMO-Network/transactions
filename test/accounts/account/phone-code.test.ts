@@ -2,7 +2,7 @@ import { p256 } from "@noble/curves/nist.js";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { base64urlnopad } from "@scure/base";
 import { ApiKeyStamper } from "@turnkey/api-key-stamper";
-import { TurnkeyClient } from "@turnkey/http";
+import { TurnkeyClient, TurnkeyRequestError } from "@turnkey/http";
 import { inspect } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 
@@ -482,6 +482,17 @@ describe("attachPhone", () => {
     expect(tk.getWhoami).not.toHaveBeenCalled();
     expect(w.sent).toHaveLength(1); // the proof's
   });
+
+  it("a Turnkey failure propagates as it is, and accounts is not asked", async () => {
+    const w = world();
+    const proof = await prove(w);
+    const { client, getWhoami } = turnkey(proof.sessionKey);
+    const expired = new TurnkeyRequestError({ code: 16, message: "expired api key", details: null });
+    getWhoami.mockRejectedValue(expired);
+    const e = await attachPhone(w.cfg, client, { session: SESSION, subOrganizationId: "sub", proof }).catch((x) => x);
+    expect(e).toBe(expired);
+    expect(w.sent).toHaveLength(1); // the proof's
+  });
 });
 
 describe("detachPhone", () => {
@@ -500,6 +511,24 @@ describe("detachPhone", () => {
     expect(activity).toMatchObject({ type: "ACTIVITY_TYPE_UPDATE_USER_PHONE_NUMBER", organizationId: "sub" });
     expect(activity.parameters).toEqual({ userId: "end-user", userPhoneNumber: "" });
   });
+
+  it("an accounts refusal is an AccountsError with its code", async () => {
+    const w = world({ "DELETE /me/phone": () => refusal(401, "unauthenticated", "session expired") });
+    const { client } = turnkey(fixedKey());
+    const e = await detachPhone(w.cfg, client, { session: SESSION, subOrganizationId: "sub" }).catch((x) => x);
+    expect(e).toBeInstanceOf(AccountsError);
+    expect(e).toMatchObject({ code: "unauthenticated", status: 401, message: "unauthenticated: session expired" });
+  });
+
+  it("refuses an empty session before Turnkey is asked anything", async () => {
+    const w = world();
+    const { client, getWhoami } = turnkey(fixedKey());
+    const e = await detachPhone(w.cfg, client, { session: "", subOrganizationId: "sub" }).catch((x) => x);
+    expect(e).toBeInstanceOf(UsageError);
+    expect(e).toMatchObject({ code: "session_required" });
+    expect(getWhoami).not.toHaveBeenCalled();
+    expect(w.f).not.toHaveBeenCalled();
+  });
 });
 
 describe("no error message contains the number", () => {
@@ -514,9 +543,75 @@ describe("no error message contains the number", () => {
   const leaks = async (e: unknown, proof?: PhoneCodeProof) => {
     expect(e).toBeInstanceOf(Error);
     const out = surfaces(e);
-    for (const secret of ["2125550123", CODE, ...(proof ? [proof.verificationToken] : [])])
+    expect(out).not.toMatch(/212\D{0,4}555\D{0,4}0123/);
+    for (const secret of [CODE, SESSION, ...(proof ? [proof.verificationToken] : [])])
       expect(out).not.toContain(secret);
   };
+
+  /** Every phone call that reads accounts' answer, against a server that always gives `answer`. */
+  const everyCall = async (answer: () => Response) => {
+    const proof = await prove(world());
+    const { client } = turnkey(proof.sessionKey);
+    const cfg = withFetch(async () => answer());
+    const signedIn = { session: SESSION, subOrganizationId: "sub" };
+    const { encryptionTarget } = fakeEnclave();
+    const calls: Record<string, () => Promise<unknown>> = {
+      getPhoneCodeStatus: () => getPhoneCodeStatus(cfg),
+      requestPhoneCode: () => requestPhoneCode(cfg, { phone: PHONE, session: SESSION }),
+      provePhoneCode: () => provePhoneCode(cfg, { phone: PHONE, codeId: "p1", code: CODE, encryptionTarget }),
+      loginWithPhone: () => loginWithPhone(cfg, { proof }),
+      attachPhone: () => attachPhone(cfg, client, { ...signedIn, proof }),
+      detachPhone: () => detachPhone(cfg, client, signedIn),
+    };
+    const errors: [string, AccountsError][] = [];
+    for (const [name, run] of Object.entries(calls))
+      errors.push([name, (await run().catch((x) => x)) as AccountsError]);
+    return errors;
+  };
+
+  it.each([
+    "+12125550123",
+    "2125550123",
+    "(212) 555-0123",
+    "212-555-0123",
+    "212.555.0123",
+    "1 212 555 0123",
+    "+1 (212) 555-0123",
+    "tel:+1-212-555-0123",
+    "+1\u00a0212\u2011555\u20110123",
+  ])("nor a number accounts writes as %s, in any call", async (number) => {
+    const answer = () =>
+      refusal(409, "has_other_phone", `${number}, not ${number}.`, {
+        last2: "42",
+        numbers: [number, { number, digits: 2125550123, [number]: true }],
+      });
+    for (const [name, e] of await everyCall(answer)) {
+      expect(e, name).toBeInstanceOf(AccountsError);
+      await leaks(e);
+      expect(e.details, name).toMatchObject({ last2: "42" });
+      expect(e.message, name).toMatch(/^has_other_phone: .*\[removed\], not .*\[removed\]\.$/);
+    }
+  });
+
+  it("nor the session it sent", async () => {
+    const answer = () => refusal(401, "unauthenticated", `bad session ${SESSION}`, { header: `Bearer ${SESSION}` });
+    const errors = new Map(await everyCall(answer));
+    for (const name of ["requestPhoneCode", "attachPhone", "detachPhone"]) await leaks(errors.get(name));
+  });
+
+  it("and leaves other digits alone: dates, times, ids, last2", async () => {
+    const details = {
+      last2: "42",
+      at: "2026-12-24T10:00:00.000Z",
+      ms: 1766570400000,
+      s: 1766570400,
+      id: "3f1c2b9e-7d4a-4e8b-9c1d-5a6b7c8d9e0f",
+    };
+    for (const [name, e] of await everyCall(() => refusal(429, "rate_limited", "3 tries, wait 3600 s", details))) {
+      expect(e.message, name).toBe("rate_limited: 3 tries, wait 3600 s");
+      expect(e.details, name).toEqual(details);
+    }
+  });
 
   it("nor the code or the token, in any field, whatever accounts answers", async () => {
     const w = world({

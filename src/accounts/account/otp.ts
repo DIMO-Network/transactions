@@ -170,15 +170,15 @@ export async function proveEmailCode(cfg: SdkConfig, args: EmailCodeArgs): Promi
 }
 
 /**
- * proveEmailCode's steps, for a code sent to `to` and verified at `route`. `secrets` never
- * show in an error made from accounts' answer.
+ * proveEmailCode's steps, for a code sent to `to` and verified at `route`. `clean` is
+ * AccountsError.fromResponse's.
  */
 export async function proveCode(
   cfg: SdkConfig,
   route: "/email-codes/verify" | "/phone-codes/verify",
   to: { email: string } | { phone: string },
   args: Omit<EmailCodeArgs, "email">,
-  secrets?: readonly string[]
+  clean?: (text: string) => string
 ): Promise<EmailCodeProof> {
   const sessionKey = sessionKeyPair(args.sessionKey);
   const encryptedOtpBundle = await sealCode(args.code, args.encryptionTarget, sessionKey.publicKey);
@@ -190,7 +190,7 @@ export async function proveCode(
   const { verificationToken } = await accountsJson<{ verificationToken: string }>(
     res,
     (b) => typeof b.verificationToken === "string",
-    secrets
+    clean
   );
   let claims: { public_key: string };
   try {

@@ -1,16 +1,17 @@
 import type { TurnkeyClient } from "@turnkey/http";
 
-import { normalizeUrl, type SdkConfig, send, unboundFetch } from "../config.js";
+import { type SdkConfig, send, unboundFetch } from "../config.js";
 import { AccountsError, NoPhoneAccountError } from "../errors.js";
 import { type EmailLoginResult, isEmailLoginResult } from "./login.js";
 import { type ClientSignature, proveCode, type SessionKeyPair } from "./otp.js";
 import { accountsJson } from "./response.js";
-import { bearer, call, type MeResponse, readMe, type StampedRequest } from "./session-account.js";
+import { bearer, call, type MeResponse, readMe, type StampedRequest, url } from "./session-account.js";
 
 /**
  * Signing in with a texted code, and the number on an account. Phone numbers are E.164
- * (`+12125550123`, as toUsPhone writes a typed one). Errors made here never carry the number,
- * the code or the verification token.
+ * (`+12125550123`, as toUsPhone writes a typed one). Whatever accounts answers, an error made
+ * from it carries no US or Canada number, and not the code, the verification token or the
+ * session of the call.
  */
 
 /** What accounts allows now, for the app to show or hide its phone links and offers. */
@@ -37,12 +38,19 @@ export interface PhoneCodeProof {
   clientSignature: ClientSignature;
 }
 
-const url = (cfg: SdkConfig, path: string): string => `${normalizeUrl(cfg.accountsUrl)}/api/v2${path}`;
+// Anything shaped like a US or Canada number, however it is spaced: accounts can name one the
+// caller doesn't know. The digit runs must end where the number does, so longer ones (a time in
+// milliseconds) stay. No lookbehind for the start: Safari before 16.4 can't parse one.
+const GAP = "[\\s()./\\u2010-\\u2015-]{0,4}";
+const US_NUMBER = new RegExp(`(^|\\D)(?:\\+?1${GAP})?\\(?[2-9]\\d{2}${GAP}\\d{3}${GAP}\\d{4}(?!\\d)`, "g");
 
-/** What errors must not repeat of a number: as given, and its last ten digits after any start. */
-const phoneSecrets = (phone: string): string[] => [phone, toUsPhone(phone).slice(-10)];
-
-const proofSecrets = (proof: PhoneCodeProof): string[] => [...phoneSecrets(proof.phone), proof.verificationToken];
+/** Takes `secrets`, and any US or Canada number, out of what accounts wrote (AccountsError.fromResponse). */
+const without =
+  (...secrets: (string | undefined)[]) =>
+  (text: string): string =>
+    secrets
+      .reduce<string>((t, secret) => (secret ? t.split(secret).join("[removed]") : t), text)
+      .replace(US_NUMBER, "$1[removed]");
 
 /** GET /api/v2/phone-codes. It needs no session. */
 export async function getPhoneCodeStatus(cfg: SdkConfig): Promise<PhoneCodeStatus> {
@@ -52,7 +60,8 @@ export async function getPhoneCodeStatus(cfg: SdkConfig): Promise<PhoneCodeStatu
     (b) =>
       (b.signIn === "off" || b.signIn === "staff" || b.signIn === "on") &&
       typeof b.offers === "boolean" &&
-      (b.country === null || typeof b.country === "string")
+      (b.country === null || typeof b.country === "string"),
+    without()
   );
   return { signIn, offers, country };
 }
@@ -76,7 +85,7 @@ export async function requestPhoneCode(
   const { codeId, encryptionTarget } = await accountsJson<{ codeId: string; encryptionTarget: string }>(
     res,
     (b) => typeof b.codeId === "string" && typeof b.encryptionTarget === "string",
-    phoneSecrets(args.phone)
+    without(args.phone, args.session)
   );
   return { codeId, encryptionTarget };
 }
@@ -93,7 +102,7 @@ export async function provePhoneCode(
   args: { phone: string; codeId: string; code: string; encryptionTarget: string; sessionKey?: SessionKeyPair }
 ): Promise<PhoneCodeProof> {
   const { phone, codeId, code } = args;
-  const proof = await proveCode(cfg, "/phone-codes/verify", { phone }, args, [...phoneSecrets(phone), code]);
+  const proof = await proveCode(cfg, "/phone-codes/verify", { phone }, args, without(phone, code));
   return { phone, codeId, ...proof };
 }
 
@@ -109,7 +118,7 @@ export async function loginWithPhone(
   args: { proof: PhoneCodeProof; deviceKey?: string }
 ): Promise<EmailLoginResult & { email: string }> {
   const { proof, deviceKey } = args;
-  const secrets = proofSecrets(proof);
+  const clean = without(proof.phone, proof.verificationToken);
   const res = await send(unboundFetch(cfg), "accounts", url(cfg, "/login/phone"), {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -123,7 +132,7 @@ export async function loginWithPhone(
     }),
   });
   if (res.status === 404) {
-    const err = await AccountsError.fromResponse(res, secrets);
+    const err = await AccountsError.fromResponse(res, clean);
     if (err.code === "not_found")
       throw new NoPhoneAccountError(err.message.replace(/^not_found: /, ""), err.retryAfterSeconds);
     throw err;
@@ -131,7 +140,7 @@ export async function loginWithPhone(
   const body = await accountsJson<Omit<EmailLoginResult, "sessionKey"> & { email: string }>(
     res,
     (b) => isEmailLoginResult(b) && typeof b.email === "string",
-    secrets
+    clean
   );
   return { ...body, sessionKey: proof.sessionKey };
 }
@@ -163,7 +172,8 @@ async function stampPhone(
  * `details.last2`, the end of the number the account has now): ask the person, then call again
  * with `replace: true`. `on_another_account`: likewise, with `move: true`. `moved_recently`,
  * `cannot_hold_phone` and `phone_code_expired` can't be answered with a flag. If the answer is
- * lost, call again with the same proof.
+ * lost, call again with the same proof. Turnkey errors propagate as they are (an expired session
+ * key is `@turnkey/http`'s TurnkeyRequestError), and accounts was then not asked.
  */
 export async function attachPhone(
   cfg: SdkConfig,
@@ -184,22 +194,24 @@ export async function attachPhone(
     ...(args.replace ? { replace: true } : {}),
     ...(args.move ? { move: true } : {}),
   });
-  return readMe(res, proofSecrets(proof));
+  return readMe(res, without(proof.phone, verificationToken, session));
 }
 
 /**
  * Take the number off the signed-in account (DELETE /api/v2/me/phone), and off its Turnkey
  * user. `turnkey` is as for attachPhone. Unlike removePhone, which only clears Turnkey's copy,
- * this ends sign-in by text and permission to text.
+ * this ends sign-in by text and permission to text. Turnkey errors propagate as they are, as
+ * from attachPhone.
  */
 export async function detachPhone(
   cfg: SdkConfig,
   turnkey: TurnkeyClient,
   args: { session: string; subOrganizationId: string }
 ): Promise<MeResponse> {
-  bearer(args.session);
+  const { session } = args;
+  bearer(session); // as in attachPhone
   const signedPhoneRemoval = await stampPhone(turnkey, args.subOrganizationId, { userPhoneNumber: "" });
-  return readMe(await call(cfg, args.session, "DELETE", "/me/phone", { signedPhoneRemoval }));
+  return readMe(await call(cfg, session, "DELETE", "/me/phone", { signedPhoneRemoval }), without(session));
 }
 
 /**
