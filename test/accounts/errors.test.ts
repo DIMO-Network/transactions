@@ -46,6 +46,7 @@ describe("error hierarchy", () => {
         "LinkRequiredError",
         "NetworkError",
         "NoAccountError",
+        "NoPhoneAccountError",
         "OrgHostError",
         "PolicyError",
         "ProvidersExhaustedError",
@@ -88,6 +89,7 @@ describe("error hierarchy", () => {
         "key_not_allowed",
       ],
       [new sdk.AccountsError("did_taken", 409, "x"), "AccountsError", "did_taken"],
+      [new sdk.NoPhoneAccountError("x"), "NoPhoneAccountError", "not_found"],
       [new sdk.LinkRequiredError(409, "x"), "LinkRequiredError", "link_required"],
       [new sdk.RemovePhoneFirstError(409, "x"), "RemovePhoneFirstError", "remove_phone_first"],
       [
@@ -146,6 +148,43 @@ describe("error hierarchy", () => {
     it.each([undefined, "Wed, 21 Oct 2026 07:28:00 GMT", "-5", "1.5", "abc", ""])("ignores %s", async (h) => {
       const e = await sdk.AccountsError.fromResponse(res(h));
       expect(e.retryAfterSeconds).toBeUndefined();
+    });
+  });
+
+  describe("AccountsError.fromResponse details", () => {
+    const read = (body: unknown, clean?: (text: string) => string) =>
+      sdk.AccountsError.fromResponse(new Response(JSON.stringify(body), { status: 409 }), clean);
+
+    it("holds the envelope's fields beside code and message", async () => {
+      const e = await read({ error: { code: "has_other_phone", message: "x", last2: "42" }, beside: 1 });
+      expect(e.details).toEqual({ last2: "42" });
+    });
+
+    it.each([[{ error: { code: "conflict", message: "x" } }], [{ error: "conflict" }], [{}], [null], ["text"]])(
+      "is absent for %j",
+      async (body) => {
+        expect((await read(body)).details).toBeUndefined();
+      }
+    );
+
+    it("cleans the message and every field, name and number in the details, not the code", async () => {
+      const e = await read(
+        {
+          error: {
+            code: "seen_4938",
+            message: "saw 4938",
+            last2: "42",
+            deep: [{ code: "is 4938 it", "4938": 1, n: 4938 }, 7, true, null],
+          },
+        },
+        (text) => text.split("4938").join("[removed]")
+      );
+      expect(e.code).toBe("seen_4938");
+      expect(e.message).toBe("seen_4938: saw [removed]");
+      expect(e.details).toEqual({
+        last2: "42",
+        deep: [{ code: "is [removed] it", "[removed]": 1, n: "[removed]" }, 7, true, null],
+      });
     });
   });
 

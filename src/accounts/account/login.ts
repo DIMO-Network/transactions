@@ -51,7 +51,7 @@ const isLoginResult = (b: Record<string, unknown>): boolean =>
   (b.did === null || typeof b.did === "string");
 
 // Both flags are required: a missing one is invalid_response, never a reassuring default.
-const isEmailLoginResult = (b: Record<string, unknown>): boolean =>
+export const isEmailLoginResult = (b: Record<string, unknown>): boolean =>
   isLoginResult(b) &&
   typeof b.session === "string" &&
   typeof b.emailVerified === "boolean" &&
@@ -86,6 +86,10 @@ export async function requestEmailCode(
  * sends token and signature to POST /api/v2/login/email. The code itself never leaves the
  * device. `sessionKey` defaults to a fresh P-256 pair.
  *
+ * `deviceKey` is recordSignInWithSession's. It matters for a texted code (requestEmailCode's
+ * `sms` channel), where accounts itself emails the account about the sign-in: with it, accounts
+ * sends no email for a device it knows. After an emailed code accounts ignores it.
+ *
  * A proven code for an email with no account is NoAccountError (404 `not_found`, a subclass of
  * AccountsError) that carries the proof it sent: `catch (e) { if (e instanceof NoAccountError)
  * await signUpWithEmail(cfg, { email, codeId, proof: e.proof }) }`. Other errors are as before.
@@ -95,7 +99,10 @@ export async function requestEmailCode(
  * before anything is sent: UsageError `key_pair_invalid` (a bad `sessionKey`), TurnkeyError
  * `encryption_target_invalid` (a target Turnkey's enclave didn't sign).
  */
-export async function loginWithEmail(cfg: SdkConfig, args: EmailCodeArgs): Promise<EmailLoginResult> {
+export async function loginWithEmail(
+  cfg: SdkConfig,
+  args: EmailCodeArgs & { deviceKey?: string }
+): Promise<EmailLoginResult> {
   const proof = await proveEmailCode(cfg, args);
   const { verificationToken, sessionKey, clientSignature } = proof;
   const res = await send(unboundFetch(cfg), "accounts", `${normalizeUrl(cfg.accountsUrl)}/api/v2/login/email`, {
@@ -107,6 +114,7 @@ export async function loginWithEmail(cfg: SdkConfig, args: EmailCodeArgs): Promi
       verificationToken,
       sessionPublicKey: sessionKey.publicKey,
       clientSignature,
+      ...(args.deviceKey !== undefined ? { deviceKey: args.deviceKey } : {}),
     }),
   });
   if (res.status === 404) {

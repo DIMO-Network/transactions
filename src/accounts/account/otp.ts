@@ -112,7 +112,7 @@ export interface ClientSignature {
   signature: string;
 }
 
-/** What an emailed code proves, ready for POST /api/v2/login/email or /api/v2/accounts. */
+/** What a one-time code proves: an emailed one, ready for POST /api/v2/login/email or /api/v2/accounts. */
 export interface EmailCodeProof {
   verificationToken: string;
   sessionKey: SessionKeyPair;
@@ -151,7 +151,7 @@ async function sealCode(code: string, encryptionTarget: string, publicKey: strin
   } catch (cause) {
     throw new TurnkeyError(
       "encryption_target_invalid",
-      "the email code's encryption target is not one Turnkey's enclave signed; request a new code",
+      "the code's encryption target is not one Turnkey's enclave signed; request a new code",
       { cause }
     );
   }
@@ -166,16 +166,31 @@ async function sealCode(code: string, encryptionTarget: string, publicKey: strin
  * `invalid_response`, and nothing is signed for it.
  */
 export async function proveEmailCode(cfg: SdkConfig, args: EmailCodeArgs): Promise<EmailCodeProof> {
+  return proveCode(cfg, "/email-codes/verify", { email: args.email }, args);
+}
+
+/**
+ * proveEmailCode's steps, for a code sent to `to` and verified at `route`. `clean` is
+ * AccountsError.fromResponse's.
+ */
+export async function proveCode(
+  cfg: SdkConfig,
+  route: "/email-codes/verify" | "/phone-codes/verify",
+  to: { email: string } | { phone: string },
+  args: Omit<EmailCodeArgs, "email">,
+  clean?: (text: string) => string
+): Promise<EmailCodeProof> {
   const sessionKey = sessionKeyPair(args.sessionKey);
   const encryptedOtpBundle = await sealCode(args.code, args.encryptionTarget, sessionKey.publicKey);
-  const res = await send(unboundFetch(cfg), "accounts", `${normalizeUrl(cfg.accountsUrl)}/api/v2/email-codes/verify`, {
+  const res = await send(unboundFetch(cfg), "accounts", `${normalizeUrl(cfg.accountsUrl)}/api/v2${route}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ email: args.email, codeId: args.codeId, encryptedOtpBundle }),
+    body: JSON.stringify({ ...to, codeId: args.codeId, encryptedOtpBundle }),
   });
   const { verificationToken } = await accountsJson<{ verificationToken: string }>(
     res,
-    (b) => typeof b.verificationToken === "string"
+    (b) => typeof b.verificationToken === "string",
+    clean
   );
   let claims: { public_key: string };
   try {

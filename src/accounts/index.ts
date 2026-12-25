@@ -32,6 +32,7 @@ export {
 } from "./account/login.js";
 export {
   buildLoginSignatureMessage,
+  type ClientSignature,
   type EmailCodeArgs,
   type EmailCodeProof,
   proveEmailCode,
@@ -39,6 +40,17 @@ export {
 } from "./account/otp.js";
 export { addPasskey, type PasskeyAttestation, type PasskeyTransport, removePasskey } from "./account/passkeys.js";
 export { removePhone } from "./account/phone.js";
+export {
+  attachPhone,
+  detachPhone,
+  getPhoneCodeStatus,
+  loginWithPhone,
+  type PhoneCodeProof,
+  type PhoneCodeStatus,
+  provePhoneCode,
+  requestPhoneCode,
+  toUsPhone,
+} from "./account/phone-code.js";
 export { waitForUserOperationReceipt, type WaitForUserOperationReceiptOptions } from "./account/receipt.js";
 export {
   addPasskeys,
@@ -186,6 +198,7 @@ export {
   LinkRequiredError,
   NetworkError,
   NoAccountError,
+  NoPhoneAccountError,
   PolicyError,
   type PolicyErrorCode,
   ProvidersExhaustedError,

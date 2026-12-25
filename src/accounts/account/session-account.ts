@@ -70,7 +70,13 @@ export interface CreateAccountResponse {
 export interface MeResponse extends SessionAccountView {
   hasPasskey: boolean;
   credentialIds: string[];
+  /** Whether a texted code signs in to the account. */
   hasPhone: boolean;
+  /**
+   * The account's confirmed number (E.164) and when it was confirmed (ISO 8601), or null. It is
+   * the person's phone number: don't log this answer.
+   */
+  phone: { number: string; verifiedAt: string } | null;
 }
 
 /** A request the client stamped for Turnkey, which accounts forwards as given (accounts' StampedRequest). */
@@ -165,14 +171,28 @@ const isMeResponse = (b: Record<string, unknown>): boolean =>
   typeof b.hasPasskey === "boolean" &&
   typeof b.hasPhone === "boolean" &&
   Array.isArray(b.credentialIds) &&
-  b.credentialIds.every((c) => typeof c === "string");
+  b.credentialIds.every((c) => typeof c === "string") &&
+  (b.phone === undefined ||
+    b.phone === null ||
+    (isObject(b.phone) && typeof b.phone.number === "string" && typeof b.phone.verifiedAt === "string"));
+
+/** A MeResponse. An accounts that doesn't know phone numbers yet sends no `phone`: that is null. */
+export async function readMe(res: Response, clean?: (text: string) => string): Promise<MeResponse> {
+  const me = await accountsJson<Omit<MeResponse, "phone"> & Partial<Pick<MeResponse, "phone">>>(
+    res,
+    isMeResponse,
+    clean
+  );
+  return { ...me, phone: me.phone ?? null };
+}
 
 const isCreateAccountResponse = (b: Record<string, unknown>): boolean =>
   isAccountView(b.account) && (b.session === undefined || typeof b.session === "string");
 
-const url = (cfg: SdkConfig, path: string): string => `${normalizeUrl(cfg.accountsUrl)}/api/v2${path}`;
+/** The v2 route `path` on accounts. */
+export const url = (cfg: SdkConfig, path: string): string => `${normalizeUrl(cfg.accountsUrl)}/api/v2${path}`;
 
-function bearer(session: string): Record<string, string> {
+export function bearer(session: string): Record<string, string> {
   if (typeof session !== "string" || session === "") {
     throw new UsageError("session_required", "a Turnkey session JWT is required");
   }
@@ -180,7 +200,7 @@ function bearer(session: string): Record<string, string> {
 }
 
 /** One accounts call with the session as Bearer; `body` is sent as JSON when given. */
-function call(cfg: SdkConfig, session: string, method: string, path: string, body?: unknown): Promise<Response> {
+export function call(cfg: SdkConfig, session: string, method: string, path: string, body?: unknown): Promise<Response> {
   const headers: Record<string, string> = bearer(session);
   if (body !== undefined) headers["content-type"] = "application/json";
   return send(unboundFetch(cfg), "accounts", url(cfg, path), {
@@ -232,7 +252,7 @@ export async function signUpWithEmail(cfg: SdkConfig, args: SignUpWithEmailArgs)
 
 /** GET /api/v2/me: the signed-in account, with what a sign-in screen needs. 401 `unauthenticated` for a bad or expired session. */
 export async function getMeWithSession(cfg: SdkConfig, session: string): Promise<MeResponse> {
-  return accountsJson<MeResponse>(await call(cfg, session, "GET", "/me"), isMeResponse);
+  return readMe(await call(cfg, session, "GET", "/me"));
 }
 
 /**
@@ -245,7 +265,7 @@ export async function addPasskeys(cfg: SdkConfig, session: string, req: MePasske
     signedCreateAuthenticatorsRequest: req.signedCreateAuthenticatorsRequest,
     ...(req.signedAuthenticatorRemoval != null ? { signedAuthenticatorRemoval: req.signedAuthenticatorRemoval } : {}),
   };
-  return accountsJson<MeResponse>(await call(cfg, session, "POST", "/me/passkeys", body), isMeResponse);
+  return readMe(await call(cfg, session, "POST", "/me/passkeys", body));
 }
 
 /**
@@ -255,10 +275,7 @@ export async function addPasskeys(cfg: SdkConfig, session: string, req: MePasske
  * sign-up that answered `smartAccount: null`.
  */
 export async function deployWallet(cfg: SdkConfig, session: string, chain?: SupportedChain): Promise<MeResponse> {
-  return accountsJson<MeResponse>(
-    await call(cfg, session, "POST", "/me/deploy", chain === undefined ? {} : { chain }),
-    isMeResponse
-  );
+  return readMe(await call(cfg, session, "POST", "/me/deploy", chain === undefined ? {} : { chain }));
 }
 
 /**
@@ -277,7 +294,9 @@ export async function deleteAccountWithSession(
 
 /**
  * POST /api/v2/me/sign-ins: tell accounts a browser signed in, so it can email a notice for
- * a new one. Call it after any sign-in. Resolves on 204, whether or not a notice goes out.
+ * a new one. Call it after an emailed code, a passkey or a sign-up. After a texted code accounts
+ * sends the notice itself: pass `deviceKey` to the login instead. Resolves on 204, whether or not
+ * a notice goes out.
  */
 export async function recordSignInWithSession(cfg: SdkConfig, session: string, req: MeSignInRequest): Promise<void> {
   const body: MeSignInRequest = {

@@ -263,34 +263,58 @@ export function parseRetryAfter(header: string | null | undefined): number | und
  * so new codes can appear without an SDK release (the SDK adds `invalid_response` for a
  * 2xx body that was not the expected JSON, and `unknown_error` for a body without a code).
  * `retryAfterSeconds` is the response's Retry-After when it was an integer number of seconds.
+ * `details` holds the fields the server put beside `code` and `message`, such as `last2` of
+ * `has_other_phone`. Absent when there are none.
  */
 export class AccountsError extends AccountSdkError {
   readonly status: number;
   readonly retryAfterSeconds?: number;
-  constructor(code: string, status: number, message: string, retryAfterSeconds?: number) {
+  readonly details?: Readonly<Record<string, unknown>>;
+  constructor(
+    code: string,
+    status: number,
+    message: string,
+    retryAfterSeconds?: number,
+    details?: Readonly<Record<string, unknown>>
+  ) {
     super(code, `${code}: ${message}`);
     this.name = "AccountsError";
     this.status = status;
     if (retryAfterSeconds !== undefined) this.retryAfterSeconds = retryAfterSeconds;
+    if (details !== undefined) this.details = details;
   }
 
-  /** Read a non-ok accounts response into an AccountsError (tolerates non-JSON bodies). */
-  static async fromResponse(res: Response): Promise<AccountsError> {
+  /**
+   * Read a non-ok accounts response into an AccountsError (tolerates non-JSON bodies).
+   * `clean` takes what must not be repeated out of the message and the details: apps log
+   * errors, and send them to error reporters.
+   */
+  static async fromResponse(res: Response, clean: (text: string) => string = (t) => t): Promise<AccountsError> {
     let code = "unknown_error";
     let message = `accounts returned HTTP ${res.status}`;
+    let details: Record<string, unknown> | undefined;
     try {
-      const e = (
-        JSON.parse(await res.text()) as {
-          error?: { code?: unknown; message?: unknown };
-        } | null
-      )?.error;
-      if (typeof e?.code === "string") code = e.code;
-      if (typeof e?.message === "string") message = e.message;
+      const e = (JSON.parse(await res.text()) as { error?: unknown } | null)?.error;
+      if (typeof e === "object" && e !== null) {
+        const { code: c, message: m, ...rest } = e as Record<string, unknown>;
+        if (typeof c === "string") code = c;
+        if (typeof m === "string") message = clean(m);
+        if (Object.keys(rest).length > 0) details = cleanJson(rest, clean) as Record<string, unknown>;
+      }
     } catch {
       /* non-JSON body */
     }
-    return new AccountsError(code, res.status, message, parseRetryAfter(res.headers.get("retry-after")));
+    return new AccountsError(code, res.status, message, parseRetryAfter(res.headers.get("retry-after")), details);
   }
+}
+
+/** `value` (parsed JSON) with `clean` run over every string, number and field name in it. */
+function cleanJson(value: unknown, clean: (text: string) => string): unknown {
+  if (typeof value === "string") return clean(value);
+  if (typeof value === "number") return clean(String(value)) === String(value) ? value : clean(String(value));
+  if (Array.isArray(value)) return value.map((v) => cleanJson(v, clean));
+  if (typeof value !== "object" || value === null) return value;
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [clean(k), cleanJson(v, clean)]));
 }
 
 /**
@@ -331,6 +355,26 @@ export class NoAccountError extends AccountsError {
   /** util.inspect / console.log output without the proof. */
   [Symbol.for("nodejs.util.inspect.custom")](): string {
     return `${this.name}: ${this.message} { code: '${this.code}', status: ${this.status} }`;
+  }
+}
+
+/**
+ * loginWithPhone's proof is good, but the number signs in to no account (404 `not_found`). Keep
+ * the PhoneCodeProof in memory, ask for the person's email, sign them in or up by email with
+ * `sessionKey: proof.sessionKey`, then call attachPhone with the proof.
+ *
+ * It doesn't mean that no account has the number. One may, while its email isn't verified or
+ * Turnkey no longer holds the number for it, so attachPhone can still answer
+ * `on_another_account` or `cannot_hold_phone`.
+ *
+ * The proof is not on this error, because apps log errors and it holds the number, a token and a
+ * private key.
+ */
+export class NoPhoneAccountError extends AccountsError {
+  declare readonly code: "not_found";
+  constructor(message: string, retryAfterSeconds?: number) {
+    super("not_found", 404, message, retryAfterSeconds);
+    this.name = "NoPhoneAccountError";
   }
 }
 
@@ -483,7 +527,7 @@ export type TurnkeyErrorCode =
  * Turnkey answered, but not with what the SDK needs (no signature, a key that does not
  * match, an ambiguous wallet, a sub-org that does not hold the wallet: `sub_org_mismatch`,
  * a passkey that loginWithPasskey found is an org's, not a person's: `org_sub_org`, or an
- * email code's encryption target that Turnkey's enclave did not sign: `encryption_target_invalid`, or
+ * emailed or texted code's encryption target that Turnkey's enclave did not sign: `encryption_target_invalid`, or
  * a passkey STAMP_LOGIN that failed or returned no session: `stamp_login_failed`, with `status` when
  * Turnkey answered).
  */

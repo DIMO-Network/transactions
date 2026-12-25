@@ -115,9 +115,107 @@ Errors before anything is sent: `UsageError` `key_pair_invalid` (a `sessionKey` 
 
 `claimDid` signs in with scopes `read` and `write` (a wider `scope` is allowed, a narrower one is a `UsageError`) and returns `{ did, session, account }`, where `account` is the `AccountView` that `PUT /me/did` answered with (or `GET /me`, on a repeat that confirms an earlier link). `getMe` and `recordSignIn` fail fast with `UsageError` `scope_missing` before any request when the session lacks the scope. The DID `claimDid` creates is always wallet-only (`{ wallet }`, no services, no aliases): accounts links nothing else, and refuses any log other than that one genesis. With a `signingKey`, `claimDid` submits the wallet-only genesis, signs in with `#wallet`, sends `PUT /me/did` with no body, and only once the link succeeded (DIMO is then off the root) adds `#signing` with a wallet-signed key update (`addDeviceKey`). If that last step fails, the DID is already linked: call `claimDid` again with the same arguments and it finishes adding the key (an earlier attempt whose answer was lost is recognised, and the link is confirmed with `GET /me`). Any other existing state, including a genesis that carries `#signing`, throws `UnexpectedDidStateError` (`did_unexpected_state`, `linked: false`) before signing in; the caller's own `#signing` update on a DID the account is not linked to is `did_unlinkable` (accounts links only a bare genesis, so that DID can never be claimed). Right after the link, with or without a signing key, `claimDid` reads the verified log again: an operation the previous wallet signer appended before the handover (one accounts' check did not see) is `UnexpectedDidStateError` with `linked: true`, and `#signing` is never built on it. The DID is linked by then and only the wallet can sign it: remove the listed keys with `removeDeviceKey`, then add the signing key with `addDeviceKey`. When a v1 sub-org that DIMO has already left still holds the end user's phone number on Turnkey, `PUT /me/did` answers 409 `remove_phone_first` and `claimDid` throws `RemovePhoneFirstError` (an `AccountsError`): call `removePhone(turnkey, { subOrganizationId })` with the user's own Turnkey session for the sub-org (their passkey or email-login session stamper; `userId` defaults to the stamping user), then `claimDid` again. `claimDid` retries `PUT /me/did` up to 3 times when accounts answers 503 `unavailable` (directory propagation lag), honouring `Retry-After` (default 1 s, capped at 5 s).
 
-Every error is an `AccountSdkError` with a stable `code`; branch on the class or the code, never the message. The SDK's own error classes (`PolicyError`, `UsageError`, `TurnkeyError`, `EncodingError`, `GasProxyError`, `DeleteIncompleteError`) type `code` as a union of literals. `AccountsError.code` stays a `string`: it is the accounts server's own code from its `{error:{code,message}}` envelope, which is open, so new codes can appear without an SDK release. `AccountsError.retryAfterSeconds` is the response's `Retry-After` when it was an integer number of seconds (an HTTP-date is ignored).
+Every error is an `AccountSdkError` with a stable `code`; branch on the class or the code, never the message. The exception is Turnkey errors from a `TurnkeyClient` you pass in (`@turnkey/http`'s `TurnkeyRequestError`, as for an expired session key): `removePhone`, `attachPhone` and `detachPhone`, among others, let them propagate as they are. The SDK's own error classes (`PolicyError`, `UsageError`, `TurnkeyError`, `EncodingError`, `GasProxyError`, `DeleteIncompleteError`) type `code` as a union of literals. `AccountsError.code` stays a `string`: it is the accounts server's own code from its `{error:{code,message}}` envelope, which is open, so new codes can appear without an SDK release. `AccountsError.retryAfterSeconds` is the response's `Retry-After` when it was an integer number of seconds (an HTTP-date is ignored). `AccountsError.details` holds the envelope's other fields, and is undefined when there are none.
 
 `deploySmartAccount` and `sendUserOperation` need a session with scope `write`, and refuse an RPC (`cfg.rpcUrls[chainId]`) whose `eth_chainId` is another chain with `UsageError` `chain_mismatch`, before anything is signed. Each provider attempt prepares the UserOp, signs it and sends it. The gas proxy answering 401, 403 or 429 is about this session, not the provider, so the SDK stops and throws `GasProxyError` (`status`, `provider`, and for 429 `retryAfterSeconds`) instead of trying the next provider. Any other failure before the send (sponsorship, estimation, a 5xx) falls through to the next provider, which prepares and signs again with the same nonce: the SDK reads the EntryPoint nonce once per call, so at most one op per call can ever be included, even when a provider's error looked like a refusal but its bundler took the op. At the send, only a definite refusal falls through: a JSON-RPC error with a numeric code other than `-32603`, or another HTTP 4xx. Every other send failure (a timeout, a network error, a body that cannot be read or parsed, HTTP 5xx, `-32603`), and a 2xx whose `result` is not the op's hash (compared case-insensitively), may have reached the bundler, so it never falls through: the SDK asks the same provider once for the op's hash (computed locally before the send) and returns it if the answer carries the op, else throws `UserOperationUnknownError` (`userOpHash`, `provider`, `nonce`). That lookup can come back empty even when the provider accepted the op (still in flight, or a bundler that indexes only included ops), so the op may still land: poll the receipt for `userOpHash`, or the account's EntryPoint nonce against `nonce`, before sending again. The send waits up to 30 s (longer than the proxy's own 25 s wait for the bundler, so the proxy's 504 arrives first); every other proxy request (sponsorship, gas price, estimation, lookups, receipts) waits 10 s, so a hung call falls through quickly. The proxy transport does not retry on its own.
+
+### Phone codes (US and Canada)
+
+Signing in with a texted code:
+
+```ts
+import {
+  attachPhone,
+  getPhoneCodeStatus,
+  loginWithEmail,
+  loginWithPhone,
+  NoPhoneAccountError,
+  provePhoneCode,
+  requestPhoneCode,
+  toUsPhone,
+} from "@dimo-network/transactions/accounts";
+
+const { signIn, offers, country } = await getPhoneCodeStatus(cfg); // what to show
+
+const phone = toUsPhone("(212) 555-0123"); // "+12125550123": the calls send `phone` as given
+const { codeId, encryptionTarget } = await requestPhoneCode(cfg, { phone });
+const proof = await provePhoneCode(cfg, { phone, codeId, code, encryptionTarget }); // good for 10 minutes
+
+let session, subOrganizationId;
+try {
+  ({ session, subOrganizationId } = await loginWithPhone(cfg, { proof, deviceKey }));
+} catch (e) {
+  if (!(e instanceof NoPhoneAccountError)) throw e;
+  // The number signs in to no account. Sign in (or up) by email with the same key, then attach it.
+  ({ session, subOrganizationId } = await loginWithEmail(cfg, { ...emailCode, sessionKey: proof.sessionKey }));
+  // `turnkey` stamps with proof.sessionKey, which is now a key of the account's Turnkey user.
+  await attachPhone(cfg, turnkey, { session, subOrganizationId, proof }); // it can ask first: see below
+}
+```
+
+Someone signed in adds a number. `turnkey` stamps with their current session key; the proof has a key of its own:
+
+```ts
+import {
+  AccountsError,
+  attachPhone,
+  detachPhone,
+  provePhoneCode,
+  requestPhoneCode,
+} from "@dimo-network/transactions/accounts";
+
+const { codeId, encryptionTarget } = await requestPhoneCode(cfg, { phone, session });
+const proof = await provePhoneCode(cfg, { phone, codeId, code, encryptionTarget });
+
+const agreed: { replace?: boolean; move?: boolean } = {}; // what the person has said yes to so far
+let me;
+while (!me) {
+  try {
+    me = await attachPhone(cfg, turnkey, { session, subOrganizationId, proof, ...agreed });
+  } catch (e) {
+    if (!(e instanceof AccountsError)) throw e;
+    if (e.code === "has_other_phone" && (await confirmReplace(e.details?.last2))) agreed.replace = true;
+    else if (e.code === "on_another_account" && (await confirmMove())) agreed.move = true;
+    else throw e;
+  }
+}
+
+await detachPhone(cfg, turnkey, { session, subOrganizationId }); // takes the number off again
+```
+
+The code is sealed on the device as an email code is, and `loginWithPhone` answers what `loginWithEmail` does, with the account's `email`. `requestPhoneCode` answers the same way whether or not the number is on an account. `attachPhone` and `detachPhone` answer the account as `GET /me` does, where `phone` is `{ number, verifiedAt }` or null. An accounts service without phone numbers sends no `phone`, which reads as null.
+
+What the refusals mean, all `AccountsError`:
+
+| Call                                                | Answer                                  | Next step                                                                                                         |
+| --------------------------------------------------- | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `requestPhoneCode`                                  | 400 `phone_unsupported`                 | Not a US or Canada number: ask for another                                                                        |
+| `requestPhoneCode`                                  | 400 `phone_refused`                     | The number can't get texts: ask for another                                                                       |
+| `provePhoneCode`                                    | 401 `unauthenticated`                   | The code is wrong, used or expired. The third wrong try spends it: offer a new code                               |
+| `loginWithPhone`                                    | 404 `not_found` (`NoPhoneAccountError`) | Sign in or up by email, then `attachPhone`                                                                        |
+| `loginWithPhone`                                    | 401 `unauthenticated`                   | The proof is used up, over 10 minutes old or doesn't check out: ask for a new code                                |
+| `attachPhone`                                       | 409 `has_other_phone`                   | The account has another number, ending in `details.last2`: ask the person, then add `replace: true`               |
+| `attachPhone`                                       | 409 `on_another_account`                | The number is on another account: ask the person, then add `move: true`                                           |
+| `attachPhone`                                       | 409 `moved_recently`                    | A number moves once in 24 hours: try again tomorrow                                                               |
+| `attachPhone`                                       | 409 `cannot_hold_phone`                 | The account's email isn't verified, or the person can't change their own Turnkey account: only support can fix it |
+| `attachPhone`                                       | 410 `phone_code_expired`                | The proof is used up or over 10 minutes old: ask for a new code                                                   |
+| `requestPhoneCode`, `loginWithPhone`, `attachPhone` | 503 `phone_off`                         | Texted codes are switched off, or off for this number: offer email, and don't retry                               |
+| any                                                 | 429 `rate_limited`                      | Wait `retryAfterSeconds`                                                                                          |
+| any                                                 | 503 `unavailable`                       | Send the same call again shortly                                                                                  |
+
+**Two questions can follow each other.** accounts asks one thing at a time. An account that has another number, taking one that is on someone else's account, gets `has_other_phone` and then `on_another_account`. Keep the flags the person already agreed to and add the new one, as above: with `move: true` alone, accounts asks about `has_other_phone` again.
+
+**A code is proven once.** `provePhoneCode` spends the code when it succeeds, so keep the proof: proving the same code again is a 401. After a 503 `unavailable` from `loginWithPhone` the proof is still good, so send the same call again.
+
+**When an answer is lost** (`NetworkError`), the call may have worked. Send it again as it was. `attachPhone` with the same proof and the same flags succeeds even if the first one did. `provePhoneCode` may have spent the code, and `loginWithPhone` the proof: a 401 then means "ask for a new code".
+
+**`NoPhoneAccountError` doesn't mean that no account has the number.** One may, while its email isn't verified or Turnkey no longer holds the number for it. So `on_another_account` or `cannot_hold_phone` can still follow from `attachPhone`.
+
+After a texted code accounts itself emails the account about the sign-in. Pass `deviceKey` (the one `recordSignInWithSession` takes) to `loginWithPhone`, and to `loginWithEmail` when its code went by `sms`, and accounts sends no email for a device it knows. Call `recordSignInWithSession` after the other sign-ins: an emailed code, a passkey or a sign-up.
+
+A `PhoneCodeProof` holds the number, a token and the session's private key. Keep it in memory: not in a log, an analytics event or a route's params. Errors made from accounts' answers to these calls carry none of them, nor the code or the session you passed: the SDK cuts them, and anything shaped like a US or Canada number, out of the message and `details`. Turnkey errors propagate as they are from `attachPhone` and `detachPhone`; accounts was then not asked, and nothing changed.
+
+Don't log a `/me` answer: its `phone` is the person's number.
 
 ### Deleting the account
 
@@ -281,6 +379,8 @@ if (session.expiresAt.getTime() <= Date.now()) {
 The token is bound to the DPoP key's thumbprint (`cnf.jkt`), so a restored token only works with the same pair. `clockOffsetMs` is set when the device clock was 5 s or more off dauth's at sign-in (measured from the challenge's `Issued At`, read only when it is strict RFC 3339; more than 24 h off is `ClockSkewError`, thrown before anything is signed): every DPoP proof for the session adds it to the device clock, so a phone whose clock runs minutes fast or slow still passes the servers' `iat` window. Keep it with the token. localStorage cannot hold a `CryptoKey`; do not export the private key to make it fit. React Native apps implement `Signer` and `DpopKey` over the platform keystore instead.
 
 ## Before publishing
+
+0.11.0 adds the phone calls and `MeResponse.phone`. `phone` is required in the type, so a `MeResponse` built by hand (a test's, say) now needs `phone: null`. It holds the person's phone number, so an app that logs `/me` answers must stop. Nothing else needs a newer accounts service: against one without the phone routes the phone calls fail with `AccountsError` `unknown_error` (404), and everything else works as before.
 
 0.7.0 changes the email-code contract (breaking): `requestEmailCode` needs `encryptionTarget` in the answer, `loginWithEmail` and a code signup call `POST /api/v2/email-codes/verify`, and both read `session` instead of `credentialBundle`. Publish it only after the accounts service with those routes (Turnkey's `INIT_OTP_V3`, `VERIFY_OTP_V2` and `OTP_LOGIN_V2`) is deployed to every environment the release targets, dev included. Against an older accounts every code login and code signup fails: `requestEmailCode` with `AccountsError` `invalid_response` (no `encryptionTarget`), and `/email-codes/verify` doesn't exist there.
 
